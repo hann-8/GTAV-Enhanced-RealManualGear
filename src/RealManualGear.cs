@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
@@ -49,6 +50,10 @@ namespace RealManualGear
         private float _steeringCurveExponent = 2.0f;      // Nonlinear power curve (20% stick ≈ 4% lock, 100% stick = 100% lock)
         private float _highSpeedSteerFactor = 0.38f;      // Effective max wheel lock at 200+ km/h (100% lock below 40 km/h)
         private float _steeringSmoothness = 1.0f;         // Anti-twitch turn-in smoothing (fast return & counter-steer)
+
+        // Exhaust Backfire Pops & Flames (v2.5)
+        private bool _enableBackfireEffects = true;       // Real shift-cut audio wake + native exhaust bone flames
+        private float _backfireIntensity = 1.0f;          // Flame scale & overrun pop probability multiplier (0.5~1.5)
 
         // Controls
         private Keys _shiftUpKey = Keys.ShiftKey;
@@ -104,6 +109,25 @@ namespace RealManualGear
         private float _stoppedTimer = 0f;
         private float _prevForwardSpeed = 0f;
         private int _lastManualStopUpshiftMs = -10000;
+
+        // Backfire & shift-cut audio/PTFX state
+        private static readonly string[] ExhaustBoneNames = new string[]
+        {
+            "exhaust", "exhaust_2", "exhaust_3", "exhaust_4",
+            "exhaust_5", "exhaust_6", "exhaust_7", "exhaust_8"
+        };
+        private readonly List<int> _exhaustBones = new List<int>();
+        private readonly Random _rng = new Random();
+        private bool _ptfxRequested = false;
+        private int _shiftCutTicks = 0;
+        private int _shiftCutPrevGear = 1;
+        private float _shiftCutRpm = 0.85f;
+        private int _pendingOverrunPops = 0;
+        private float _overrunPopTimer = 0f;
+        private float _overrunPopScale = 0.8f;
+        private float _prevThrottle = 0f;
+        private float _highThrottleHoldTime = 0f;
+        private int _lastLiftPopMs = -10000;
 
         // Input debounce
         private int _lastShiftTimeMs = 0;
@@ -204,6 +228,10 @@ namespace RealManualGear
                         TryParseFloat(v, out _highSpeedSteerFactor);
                     else if (k.Equals("SteeringSmoothness", StringComparison.OrdinalIgnoreCase))
                         TryParseFloat(v, out _steeringSmoothness);
+                    else if (k.Equals("EnableBackfireEffects", StringComparison.OrdinalIgnoreCase))
+                        bool.TryParse(v, out _enableBackfireEffects);
+                    else if (k.Equals("BackfireIntensity", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _backfireIntensity);
                     else if (k.Equals("ShiftUpKey", StringComparison.OrdinalIgnoreCase))
                         Enum.TryParse(v, true, out _shiftUpKey);
                     else if (k.Equals("ShiftDownKey", StringComparison.OrdinalIgnoreCase))
@@ -234,6 +262,7 @@ namespace RealManualGear
                 _steeringCurveExponent = Clamp(_steeringCurveExponent, 1.0f, 3.2f);
                 _highSpeedSteerFactor = Clamp(_highSpeedSteerFactor, 0.20f, 1.0f);
                 _steeringSmoothness = Clamp(_steeringSmoothness, 0.0f, 2.5f);
+                _backfireIntensity = Clamp(_backfireIntensity, 0.0f, 2.0f);
             }
             catch { }
         }
@@ -266,6 +295,11 @@ namespace RealManualGear
             _upshiftBlendTimer = 0f;
             _drivelineSlipOffset = 0f;
             _smoothedSteerNorm = 0f;
+            _shiftCutTicks = 0;
+            _pendingOverrunPops = 0;
+            _overrunPopTimer = 0f;
+            _prevThrottle = 0f;
+            _highThrottleHoldTime = 0f;
             _downshiftSurgeTimer = 0f;
             _downshiftSurgeIntensity = 0f;
             _upshiftLatchTicks = 0;
@@ -532,6 +566,14 @@ namespace RealManualGear
                 _carMaxSteerDeg = Clamp(_carMaxSteerDeg, 26f, 46f);
                 _smoothedSteerNorm = 0f;
 
+                // Enable native GTA exhaust pops & cache all exhaust pipe bone indices for backfire flames
+                CacheExhaustBones(veh);
+                if (_enableBackfireEffects)
+                {
+                    try { Function.Call(Hash.ENABLE_VEHICLE_EXHAUST_POPS, veh, true); } catch { }
+                    RequestBackfirePtfx();
+                }
+
                 _selectedGear = GuessGearForSpeed(forwardSpeed, _maxGears, _flatMaxVel);
                 _virtualRpm = Clamp(veh.CurrentRPM, 0.20f, 0.94f);
                 _prevForwardSpeed = forwardSpeed;
@@ -626,9 +668,21 @@ namespace RealManualGear
                     // Smooth flywheel clutch-drop transition on forward upshifts (no instant cliff drop)
                     if (prev >= 1 && forwardSpeed > 3.0f)
                     {
-                        _upshiftStartRpm = _virtualRpm;
+                        float prevRpm = _virtualRpm;
+                        _upshiftStartRpm = prevRpm;
                         _upshiftBlendDuration = 0.17f;
                         _upshiftBlendTimer = _upshiftBlendDuration;
+
+                        // High-RPM hard upshift bang! (triggers native sound-pack shift pop + crisp exhaust flash)
+                        float curGas = Game.GetControlValueNormalized(Control.VehicleAccelerate);
+                        if (_enableBackfireEffects && _backfireIntensity > 0.05f && prevRpm >= 0.78f && curGas > 0.55f && forwardSpeed > 8.0f)
+                        {
+                            _shiftCutPrevGear = prev;
+                            _shiftCutTicks = 3;
+                            _shiftCutRpm = Clamp(prevRpm + 0.04f, 0.84f, 0.98f);
+                            float flameScale = Lerp(0.75f, 1.12f, Clamp((prevRpm - 0.78f) / 0.18f, 0f, 1f)) * _backfireIntensity;
+                            TriggerExhaustFlame(veh, flameScale, false);
+                        }
                     }
                     else
                     {
@@ -694,6 +748,28 @@ namespace RealManualGear
                         else
                         {
                             _downshiftSurgeTimer = 0f;
+                        }
+
+                        // High-speed downshift backfire pops & flames!
+                        // Sends a 3-frame native gear-shift + ignition-cut pulse to wake the car's own sound pack backfire,
+                        // spawns exhaust bone flames, and queues 1~2 crisp overrun crackles on aggressive high-speed downshifts.
+                        if (_enableBackfireEffects && _backfireIntensity > 0.05f && newRatio >= 0.60f && forwardSpeed > 8.5f)
+                        {
+                            float intensity = Clamp((newRatio - 0.60f) / 0.45f, 0.15f, 1.0f);
+                            _shiftCutPrevGear = prev;
+                            _shiftCutTicks = 3;
+                            _shiftCutRpm = Clamp(0.82f + 0.16f * intensity, 0.82f, 0.985f);
+
+                            float flameScale = Lerp(0.72f, 1.22f, intensity) * _backfireIntensity;
+                            TriggerExhaustFlame(veh, flameScale, false);
+
+                            // Queue 1~2 crisp follow-up overrun crackles on high-speed downshifts (e.g. 4->3 / 3->2)
+                            if (newRatio >= 0.74f)
+                            {
+                                _pendingOverrunPops = (newRatio >= 0.90f) ? 2 : 1;
+                                _overrunPopTimer = 0.13f + (float)_rng.NextDouble() * 0.07f;
+                                _overrunPopScale = flameScale * 0.78f;
+                            }
                         }
                     }
                 }
@@ -848,75 +924,88 @@ namespace RealManualGear
                 int actualGear = veh.CurrentGear;
                 float nativeRpm = veh.CurrentRPM;
 
+                // Brief ~50ms (3-tick) native shift/ignition-cut pulse so GTA's audVehicleAudioEntity
+                // recognizes the high-RPM gearshift and fires the car's own recorded backfire pop sound!
+                bool inShiftCut = false;
+                if (_shiftCutTicks > 0)
+                {
+                    _shiftCutTicks--;
+                    inShiftCut = true;
+                    veh.CurrentGear = _shiftCutPrevGear;
+                    veh.NextGear = _selectedGear;
+                    veh.Clutch = 0.0f;
+                    veh.Throttle = 0.0f;
+                    veh.CurrentRPM = _shiftCutRpm;
+                    actualGear = _selectedGear;
+                }
+
                 // =============================================================
                 // Virtual Gear-Ratio Bridge (Fixes GTA V native downshift clutch-cutout!)
-                // When speed falls below GTA's internal downshift point for _selectedGear
-                // (e.g. < 80 km/h in 3rd gear on GT-R50), forcing CurrentGear=_selectedGear
-                // makes GTA's C++ CTransmission disengage the clutch every single frame -> 0 power!
-                // Instead, let GTA keep full clutch engagement in `actualGear`, scale torque by
-                // exact physical ratio (selectedRatio / actualRatio), and bridge back up with hysteresis.
                 // =============================================================
                 float gearRatioCorrection = 1.0f;
                 bool isBridgedGear = false;
 
-                if (actualGear > _selectedGear)
+                if (!inShiftCut)
                 {
-                    // Player downshifted below GTA's current gear -> snap immediately
-                    veh.CurrentGear = _selectedGear;
-                    veh.NextGear = _selectedGear;
-                    veh.Clutch = 1.0f;
-                    actualGear = _selectedGear;
-                }
-                else if (actualGear >= 1 && actualGear < _selectedGear)
-                {
-                    float actNativeTop = GetRawNativeGearTopSpeed(actualGear, _maxGears, _flatMaxVel);
-                    // Promote internal gear up only with clean hysteresis (well above native downshift point,
-                    // well below actualGear's top speed ceiling) so there is zero hunting & zero clutch-cutout.
-                    if (_upshiftLatchTicks > 0 && forwardSpeed >= actNativeTop * 0.84f)
+                    if (actualGear > _selectedGear)
                     {
-                        _upshiftLatchTicks--;
+                        // Player downshifted below GTA's current gear -> snap immediately
                         veh.CurrentGear = _selectedGear;
                         veh.NextGear = _selectedGear;
                         veh.Clutch = 1.0f;
                         actualGear = _selectedGear;
                     }
-                    else if (forwardSpeed >= actNativeTop * 0.88f)
+                    else if (actualGear >= 1 && actualGear < _selectedGear)
                     {
-                        int nextStep = actualGear + 1;
-                        veh.CurrentGear = nextStep;
-                        veh.NextGear = nextStep;
-                        veh.Clutch = 1.0f;
-                        actualGear = nextStep;
+                        float actNativeTop = GetRawNativeGearTopSpeed(actualGear, _maxGears, _flatMaxVel);
+                        // Promote internal gear up only with clean hysteresis (well above native downshift point,
+                        // well below actualGear's top speed ceiling) so there is zero hunting & zero clutch-cutout.
+                        if (_upshiftLatchTicks > 0 && forwardSpeed >= actNativeTop * 0.84f)
+                        {
+                            _upshiftLatchTicks--;
+                            veh.CurrentGear = _selectedGear;
+                            veh.NextGear = _selectedGear;
+                            veh.Clutch = 1.0f;
+                            actualGear = _selectedGear;
+                        }
+                        else if (forwardSpeed >= actNativeTop * 0.88f)
+                        {
+                            int nextStep = actualGear + 1;
+                            veh.CurrentGear = nextStep;
+                            veh.NextGear = nextStep;
+                            veh.Clutch = 1.0f;
+                            actualGear = nextStep;
+                        }
+                        else
+                        {
+                            // Stay smoothly engaged in actualGear (ZERO clutch cutout!) and scale to _selectedGear's ratio
+                            isBridgedGear = true;
+                            _upshiftLatchTicks = 0;
+                            float selRatio = GetGearRatio(_selectedGear, _maxGears);
+                            float actRatio = GetGearRatio(actualGear, _maxGears);
+                            gearRatioCorrection = Clamp(selRatio / actRatio, 0.28f, 1.0f);
+                            veh.Clutch = 1.0f;
+                        }
                     }
                     else
                     {
-                        // Stay smoothly engaged in actualGear (ZERO clutch cutout!) and scale to _selectedGear's ratio
-                        isBridgedGear = true;
-                        _upshiftLatchTicks = 0;
-                        float selRatio = GetGearRatio(_selectedGear, _maxGears);
-                        float actRatio = GetGearRatio(actualGear, _maxGears);
-                        gearRatioCorrection = Clamp(selRatio / actRatio, 0.28f, 1.0f);
-                        veh.Clutch = 1.0f;
-                    }
-                }
-                else
-                {
-                    // Standstill / starting from gear 0
-                    if (actualGear <= 0)
-                    {
-                        veh.CurrentGear = 1;
-                        veh.NextGear = 1;
-                        actualGear = 1;
-                        if (_selectedGear > 1)
+                        // Standstill / starting from gear 0
+                        if (actualGear <= 0)
                         {
-                            isBridgedGear = true;
-                            float selRatio = GetGearRatio(_selectedGear, _maxGears);
-                            float actRatio = GetGearRatio(1, _maxGears);
-                            gearRatioCorrection = Clamp(selRatio / actRatio, 0.28f, 1.0f);
+                            veh.CurrentGear = 1;
+                            veh.NextGear = 1;
+                            actualGear = 1;
+                            if (_selectedGear > 1)
+                            {
+                                isBridgedGear = true;
+                                float selRatio = GetGearRatio(_selectedGear, _maxGears);
+                                float actRatio = GetGearRatio(1, _maxGears);
+                                gearRatioCorrection = Clamp(selRatio / actRatio, 0.28f, 1.0f);
+                            }
                         }
+                        veh.Clutch = 1.0f;
+                        if (_upshiftLatchTicks > 0) _upshiftLatchTicks--;
                     }
-                    veh.Clutch = 1.0f;
-                    if (_upshiftLatchTicks > 0) _upshiftLatchTicks--;
                 }
 
                 float gearTop = GetGearTopSpeed(_selectedGear, _maxGears, _flatMaxVel);
@@ -957,10 +1046,27 @@ namespace RealManualGear
                     _launchBoostTimer = 0f;
 
                     float overspeed = forwardSpeed - (gearTop * 1.06f);
-                    float redTarget = ComputeRedlineRpm(nowMs, (rawThrottle > 0.2f) ? 0.950f : 0.935f);
-                    _virtualRpm = Lerp(_virtualRpm, redTarget, dt * 10f);
-                    veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.96f);
+                    if (!inShiftCut)
+                    {
+                        float redTarget = ComputeRedlineRpm(nowMs, (rawThrottle > 0.2f) ? 0.950f : 0.935f);
+                        _virtualRpm = Lerp(_virtualRpm, redTarget, dt * 10f);
+                        veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.96f);
+                    }
                     veh.EngineTorqueMultiplier = 0.0f;
+
+                    // Also execute queued follow-up overrun pops during high-speed downshift deceleration!
+                    if (_enableBackfireEffects && _backfireIntensity > 0.05f && _pendingOverrunPops > 0 && rawThrottle < 0.45f)
+                    {
+                        _overrunPopTimer -= dt;
+                        if (_overrunPopTimer <= 0f)
+                        {
+                            _pendingOverrunPops--;
+                            veh.Throttle = 0.0f;
+                            TriggerExhaustFlame(veh, _overrunPopScale, true);
+                            _overrunPopTimer = 0.14f + (float)_rng.NextDouble() * 0.10f;
+                            _overrunPopScale *= 0.84f;
+                        }
+                    }
 
                     if (veh.IsOnAllWheels && overspeed > 0f && _engineBrakingStrength > 0.01f)
                     {
@@ -1133,10 +1239,65 @@ namespace RealManualGear
                         veh.Velocity = veh.Velocity - (veh.ForwardVector * gentleDrag);
                     }
 
+                    // High-RPM lift-off overrun backfire & queued downshift crackles
+                    if (_enableBackfireEffects && _backfireIntensity > 0.05f)
+                    {
+                        // Track sustained hard pull before abrupt throttle lift-off
+                        if (rawThrottle > 0.65f && mechRpm >= 0.72f)
+                            _highThrottleHoldTime = Math.Min(_highThrottleHoldTime + dt, 2.0f);
+                        else if (rawThrottle > 0.15f)
+                            _highThrottleHoldTime = Math.Max(0f, _highThrottleHoldTime - dt * 2f);
+
+                        // Abrupt high-RPM throttle lift-off -> crisp overrun pop & flame
+                        if (_prevThrottle > 0.45f && rawThrottle < 0.06f && _highThrottleHoldTime >= 0.22f && mechRpm >= 0.72f && forwardSpeed > 8f && (nowMs - _lastLiftPopMs) >= 850)
+                        {
+                            _lastLiftPopMs = nowMs;
+                            _highThrottleHoldTime = 0f;
+                            veh.Throttle = 0.0f;
+                            veh.CurrentRPM = Clamp(mechRpm + 0.06f, 0.80f, 0.96f);
+                            float liftScale = Lerp(0.68f, 1.05f, Clamp((mechRpm - 0.72f) / 0.24f, 0f, 1f)) * _backfireIntensity;
+                            TriggerExhaustFlame(veh, liftScale, false);
+                            _pendingOverrunPops = Math.Max(_pendingOverrunPops, 1);
+                            _overrunPopTimer = 0.16f + (float)_rng.NextDouble() * 0.09f;
+                            _overrunPopScale = liftScale * 0.75f;
+                        }
+
+                        // Execute queued overrun crackle pops while decelerating at high RPM
+                        if (_pendingOverrunPops > 0)
+                        {
+                            if (rawThrottle > 0.45f || mechRpm < 0.56f || forwardSpeed < 6f)
+                            {
+                                _pendingOverrunPops = 0;
+                            }
+                            else
+                            {
+                                _overrunPopTimer -= dt;
+                                if (_overrunPopTimer <= 0f)
+                                {
+                                    _pendingOverrunPops--;
+                                    veh.Throttle = 0.0f;
+                                    // Brief native pop nudge on overrun
+                                    if (!inShiftCut && _shiftCutTicks == 0)
+                                    {
+                                        veh.CurrentRPM = Clamp(Math.Max(_virtualRpm, 0.86f), 0.82f, 0.97f);
+                                    }
+                                    TriggerExhaustFlame(veh, _overrunPopScale, true);
+                                    _overrunPopTimer = 0.14f + (float)_rng.NextDouble() * 0.11f;
+                                    _overrunPopScale *= 0.82f;
+                                }
+                            }
+                        }
+                    }
+
                     // =============================================================
                     // Smooth, Speed-Anchored RPM + Shift Transitions + Driveline Elasticity
                     // =============================================================
-                    if (_selectedGear < _maxGears && speedRatio >= 0.98f)
+                    if (inShiftCut)
+                    {
+                        // Preserve the 3-frame shift-cut RPM pulse for GTA's audio engine
+                        _virtualRpm = Lerp(_virtualRpm, _shiftCutRpm, dt * 16f);
+                    }
+                    else if (_selectedGear < _maxGears && speedRatio >= 0.98f)
                     {
                         isRedline = true;
                         _upshiftBlendTimer = 0f;
@@ -1205,6 +1366,7 @@ namespace RealManualGear
                         }
                     }
                 }
+                _prevThrottle = rawThrottle;
             }
 
             _prevForwardSpeed = forwardSpeed;
@@ -1300,6 +1462,89 @@ namespace RealManualGear
             // Write BOTH SteeringScale (interior wheel/hands animation) and exact physical SteeringAngle (degrees)
             veh.SteeringScale = Clamp(_smoothedSteerNorm, -1.0f, 1.0f);
             veh.SteeringAngle = _smoothedSteerNorm * _carMaxSteerDeg;
+        }
+
+        // =====================================================================
+        // Exhaust Bone Caching & Native Backfire Flame PTFX ("core" / "veh_backfire")
+        // =====================================================================
+        private void CacheExhaustBones(Vehicle veh)
+        {
+            _exhaustBones.Clear();
+            if (veh == null || !veh.Exists()) return;
+
+            for (int i = 0; i < ExhaustBoneNames.Length; i++)
+            {
+                try
+                {
+                    int idx = Function.Call<int>(Hash.GET_ENTITY_BONE_INDEX_BY_NAME, veh, ExhaustBoneNames[i]);
+                    if (idx >= 0 && !_exhaustBones.Contains(idx))
+                        _exhaustBones.Add(idx);
+                }
+                catch { }
+            }
+        }
+
+        private bool RequestBackfirePtfx()
+        {
+            try
+            {
+                if (Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, "core"))
+                    return true;
+                if (!_ptfxRequested)
+                {
+                    Function.Call(Hash.REQUEST_NAMED_PTFX_ASSET, "core");
+                    _ptfxRequested = true;
+                }
+                return Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, "core");
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void TriggerExhaustFlame(Vehicle veh, float scale, bool singleRandomPipe)
+        {
+            if (!_enableBackfireEffects || veh == null || !veh.Exists() || _exhaustBones.Count == 0)
+                return;
+            if (!RequestBackfirePtfx())
+                return;
+
+            scale = Clamp(scale, 0.45f, 1.65f);
+
+            try
+            {
+                if (singleRandomPipe && _exhaustBones.Count > 1)
+                {
+                    int boneIdx = _exhaustBones[_rng.Next(_exhaustBones.Count)];
+                    Function.Call(Hash.USE_PARTICLE_FX_ASSET, "core");
+                    Function.Call<bool>(
+                        Hash.START_PARTICLE_FX_NON_LOOPED_ON_ENTITY_BONE,
+                        "veh_backfire", veh,
+                        0f, 0f, 0f,
+                        0f, 0f, 0f,
+                        boneIdx, scale,
+                        false, false, false
+                    );
+                }
+                else
+                {
+                    for (int i = 0; i < _exhaustBones.Count; i++)
+                    {
+                        float s = scale * (0.90f + 0.20f * (float)_rng.NextDouble());
+                        Function.Call(Hash.USE_PARTICLE_FX_ASSET, "core");
+                        Function.Call<bool>(
+                            Hash.START_PARTICLE_FX_NON_LOOPED_ON_ENTITY_BONE,
+                            "veh_backfire", veh,
+                            0f, 0f, 0f,
+                            0f, 0f, 0f,
+                            _exhaustBones[i], s,
+                            false, false, false
+                        );
+                    }
+                }
+            }
+            catch { }
         }
 
         private void DrawHud(float speedMs, string gearStr, float rpm, bool isManual, bool isRedline, bool isLugging, bool isLaunchActive, bool isPowerband)

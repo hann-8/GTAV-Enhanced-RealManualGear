@@ -35,3 +35,7 @@
 ### v2.4 (Forza-Style Nonlinear Gamepad Steering)
 - Added `[Steering]` module active in both `AT` and `MT` on gamepad (cars & quadbikes; keyboard, motorcycles, pause, and mid-air untouched).
 - Implemented nonlinear power curve (`SteeringCurveExponent=2.0`) + center anti-jitter deadzone (`0.05`), speed-sensitive steering lock (`100%` < 40 km/h -> `38%` at 200+ km/h), drift counter-steer lock relaxation, and asymmetric turn-in vs return/counter-steer smoothing.
+
+### v2.5 (Exhaust Backfire Pops & Bone-Aligned Exhaust Flames)
+- Added `ENABLE_VEHICLE_EXHAUST_POPS` + 3-frame (~50ms) native shift/ignition-cut window on high-speed downshifts & high-RPM upshifts to wake each sound pack's recorded backfire audio.
+- Added automatic multi-exhaust bone caching (`exhaust`..`exhaust_8`) with synchronized native `core` / `veh_backfire` exhaust flames and follow-up overrun pops on high-speed downshifts and abrupt high-RPM throttle lift-off.
