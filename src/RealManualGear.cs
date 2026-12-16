@@ -112,7 +112,8 @@ namespace RealManualGear
 
         // Native shift passthrough window (lets GTA CTransmission execute real shift clutch/backfire/flames)
         private float _nativeShiftTimer = 0f;
-        private bool _nativeShiftIsDownshift = false;
+        private int _nativeShiftDelayTicks = 0;
+        private int _shiftPreHighGear = 6;
 
         // Input debounce
         private int _lastShiftTimeMs = 0;
@@ -278,7 +279,7 @@ namespace RealManualGear
             _drivelineSlipOffset = 0f;
             _smoothedSteerNorm = 0f;
             _nativeShiftTimer = 0f;
-            _nativeShiftIsDownshift = false;
+            _nativeShiftDelayTicks = 0;
             _downshiftSurgeTimer = 0f;
             _downshiftSurgeIntensity = 0f;
             _upshiftLatchTicks = 0;
@@ -649,13 +650,14 @@ namespace RealManualGear
                         _upshiftBlendDuration = 0.17f;
                         _upshiftBlendTimer = _upshiftBlendDuration;
 
-                        // If upshifting at high speed/RPM where GTA can natively engage the next gear,
-                        // open a brief native shift window so GTA's own CTransmission triggers native upshift backfire!
+                        // Open native shift window so GTA's own CTransmission executes the real upshift
+                        // and fires 100% native upshift backfire sound & exhaust flames (same as AT mode!)
                         float prevNativeTop = GetRawNativeGearTopSpeed(prev, _maxGears, _flatMaxVel);
-                        if (_enableNativeExhaustPops && forwardSpeed >= prevNativeTop * 0.72f)
+                        if (_enableNativeExhaustPops && forwardSpeed >= prevNativeTop * 0.65f)
                         {
-                            _nativeShiftTimer = 0.22f;
-                            _nativeShiftIsDownshift = false;
+                            _nativeShiftTimer = 0.24f;
+                            _nativeShiftDelayTicks = 0;
+                            _upshiftBlendTimer = 0f; // Let native RPM transition run untouched!
                             veh.HighGear = _selectedGear;
                             veh.NextGear = _selectedGear;
                         }
@@ -726,16 +728,18 @@ namespace RealManualGear
                             _downshiftSurgeTimer = 0f;
                         }
 
-                        // Let GTA V's OWN CTransmission execute the real downshift clutch transition!
-                        // Setting HighGear & NextGear without instantly teleporting CurrentGear / Clutch=1.0
-                        // allows GTA's native audVehicleAudioEntity to trigger the car's authentic built-in
-                        // downshift backfire sound & exhaust flame at exact native timing.
+                        // Let GTA V's OWN CTransmission execute a genuine native downshift!
+                        // Crucial: hold HighGear at `prev` for 3 ticks while setting NextGear=_selectedGear & Clutch=0
+                        // so HighGear does NOT silently clamp CurrentGear before CTransmission fires native backfire!
                         if (_enableNativeExhaustPops && veh.CurrentGear > _selectedGear && forwardSpeed > 6.0f)
                         {
-                            _nativeShiftTimer = 0.24f;
-                            _nativeShiftIsDownshift = true;
-                            veh.HighGear = _selectedGear;
+                            _nativeShiftTimer = 0.28f;
+                            _nativeShiftDelayTicks = 3;
+                            _shiftPreHighGear = Math.Max(prev, veh.CurrentGear);
+                            _blipTimer = 0f; // Don't overwrite native shift RPM during native downshift!
+                            veh.HighGear = _shiftPreHighGear;
                             veh.NextGear = _selectedGear;
+                            veh.Clutch = 0.0f;
                         }
                     }
                 }
@@ -885,30 +889,44 @@ namespace RealManualGear
                     }
                 }
 
-                // Lock HighGear so GTA V NEVER auto-upshifts past chosen gear
-                veh.HighGear = _selectedGear;
+                // Native shift passthrough window:
+                // - During the first 3 ticks of a downshift (_nativeShiftDelayTicks > 0), keep HighGear at the
+                //   previous gear while holding NextGear = _selectedGear & Clutch = 0 so GTA's CTransmission
+                //   actually enters ChangeGear() and fires native exhaust backfire audio + flames!
+                // - After those 3 ticks, lock HighGear = _selectedGear and let GTA finish the clutch cycle natively.
                 int actualGear = veh.CurrentGear;
                 float nativeRpm = veh.CurrentRPM;
-
-                // Native shift passthrough window:
-                // While GTA's own CTransmission is actively executing our requested shift (CurrentGear -> NextGear),
-                // do NOT teleport CurrentGear or force Clutch = 1.0f! This preserves GTA V's 100% authentic
-                // native shift backfire pops, overrun crackles, and exhaust flames.
                 bool inNativeShift = false;
+
                 if (_nativeShiftTimer > 0f)
                 {
                     _nativeShiftTimer -= dt;
-                    if (actualGear == _selectedGear && veh.Clutch >= 0.85f)
+                    if (_nativeShiftDelayTicks > 0)
                     {
-                        // GTA finished the real shift cleanly!
-                        _nativeShiftTimer = 0f;
-                    }
-                    else if (_nativeShiftTimer > 0f)
-                    {
+                        _nativeShiftDelayTicks--;
                         inNativeShift = true;
+                        veh.HighGear = _shiftPreHighGear;
                         veh.NextGear = _selectedGear;
-                        // On high-RPM downshifts, keep HighGear = _selectedGear so GTA finishes shifting immediately
+                        veh.Clutch = 0.0f;
                     }
+                    else
+                    {
+                        veh.HighGear = _selectedGear;
+                        if (actualGear == _selectedGear && veh.Clutch >= 0.85f)
+                        {
+                            _nativeShiftTimer = 0f;
+                        }
+                        else if (_nativeShiftTimer > 0f)
+                        {
+                            inNativeShift = true;
+                            veh.NextGear = _selectedGear;
+                        }
+                    }
+                }
+                else
+                {
+                    // Lock HighGear so GTA V NEVER auto-upshifts past chosen gear
+                    veh.HighGear = _selectedGear;
                 }
 
                 // =============================================================
@@ -1018,19 +1036,20 @@ namespace RealManualGear
                     _launchBoostTimer = 0f;
 
                     float overspeed = forwardSpeed - (gearTop * 1.06f);
-                    if (!inNativeShift)
+                    // Let GTA V's OWN native CurrentRPM reach 0.98~1.00 cleanly (zero 44ms fake buzzing,
+                    // and zero 0.955 artificial cap that used to block GTA's native exhaust backfire!)
+                    if (_pulseRedlineMode && !inNativeShift)
                     {
-                        float redTarget = ComputeRedlineRpm(nowMs, (rawThrottle > 0.2f) ? 0.950f : 0.935f);
-                        _virtualRpm = Lerp(_virtualRpm, redTarget, dt * 10f);
-                        veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.96f);
+                        float redTarget = ComputeRedlineRpm(nowMs, 0.965f);
+                        _virtualRpm = Lerp(_virtualRpm, redTarget, dt * 12f);
+                        veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.99f);
                     }
                     else
                     {
-                        // During native downshift transition into overspeed, let GTA's own RPM & exhaust backfire play out!
-                        _virtualRpm = Lerp(_virtualRpm, Clamp(nativeRpm, 0.30f, 0.96f), dt * 18f);
+                        _virtualRpm = Lerp(_virtualRpm, Clamp(Math.Max(nativeRpm, 0.94f), 0.30f, 1.0f), dt * 18f);
                     }
-                    // Keep EngineTorqueMultiplier at 1.0 when off-throttle so native overrun/exhaust pops stay alive!
-                    veh.EngineTorqueMultiplier = (rawThrottle > 0.05f) ? 0.0f : 1.0f;
+                    // Keep EngineTorqueMultiplier at 1.0 during native shift or off-throttle so native backfire fires!
+                    veh.EngineTorqueMultiplier = (inNativeShift || rawThrottle <= 0.05f) ? 1.0f : 0.0f;
 
                     if (veh.IsOnAllWheels && overspeed > 0f && _engineBrakingStrength > 0.01f)
                     {
@@ -1194,7 +1213,7 @@ namespace RealManualGear
                     {
                         finalTorque = Math.Max(finalTorque, 1.05f * Clamp(rawThrottle, 0.55f, 1.0f) * launchMult);
                     }
-                    veh.EngineTorqueMultiplier = (rawThrottle <= 0.03f && !isLaunchActive) ? 1.0f : Clamp(finalTorque, 0.0f, 2.5f);
+                    veh.EngineTorqueMultiplier = (inNativeShift || (rawThrottle <= 0.03f && !isLaunchActive)) ? 1.0f : Clamp(finalTorque, 0.0f, 2.5f);
 
                     // Soft engine drag when completely off throttle near redline
                     if (_selectedGear < _maxGears && speedRatio > 0.96f && rawThrottle <= 0.08f && veh.IsOnAllWheels && forwardSpeed > 5f)
@@ -1204,32 +1223,41 @@ namespace RealManualGear
                     }
 
                     // =============================================================
-                    // Smooth, Speed-Anchored RPM + Native Shift & Overrun Passthrough
+                    // Pure Native RPM Parity in Matched Gear (identical backfire timing to AT!)
+                    // Only write veh.CurrentRPM when bridged in a lower native gear, during Launch Control,
+                    // lugging, bridged blip/upshift, or clamping an abnormal low-speed wheelspin spike.
+                    // Never artificially cap matched-gear CurrentRPM below 0.96 (which blocked GTA backfires!).
                     // =============================================================
                     if (inNativeShift)
                     {
-                        // Let GTA V's own CTransmission & audVehicleAudioEntity drive RPM & exhaust pops natively!
-                        float targetShiftRpm = _nativeShiftIsDownshift ? Math.Max(nativeRpm, mechRpm) : Clamp(nativeRpm, 0.22f, 0.96f);
-                        _virtualRpm = Lerp(_virtualRpm, Clamp(targetShiftRpm, 0.22f, 0.96f), dt * 18f);
+                        // Completely hands-off on veh.CurrentRPM: let GTA's own shift + backfire play natively!
+                        _virtualRpm = Lerp(_virtualRpm, Clamp(nativeRpm, 0.20f, 1.0f), dt * 20f);
                     }
                     else if (_selectedGear < _maxGears && speedRatio >= 0.98f)
                     {
                         isRedline = true;
                         _upshiftBlendTimer = 0f;
-                        float redTarget = ComputeRedlineRpm(nowMs, (rawThrottle > 0.15f) ? 0.948f : 0.925f);
-                        _virtualRpm = Lerp(_virtualRpm, redTarget, dt * 10f);
-                        veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.96f);
+                        if (_pulseRedlineMode)
+                        {
+                            float redTarget = ComputeRedlineRpm(nowMs, 0.965f);
+                            _virtualRpm = Lerp(_virtualRpm, redTarget, dt * 12f);
+                            veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.99f);
+                        }
+                        else
+                        {
+                            // Hands-off native redline: allows native 0.98~1.00 exhaust pop/flame trigger on shift & lift-off!
+                            _virtualRpm = Lerp(_virtualRpm, Clamp(Math.Max(nativeRpm, 0.94f), 0.22f, 1.0f), dt * 16f);
+                        }
                     }
-                    else if (_blipTimer > 0f)
+                    else if (_blipTimer > 0f && isBridgedGear)
                     {
                         _blipTimer -= dt;
                         _virtualRpm = Lerp(_virtualRpm, _blipTargetRpm, dt * 22f);
-                        veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.95f);
+                        veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.96f);
                     }
                     else
                     {
-                        // Organic driveline elasticity / micro tire slip: slight forward tension under hard torque,
-                        // subtle unload dip when snapping off throttle at mid/high RPM.
+                        _blipTimer = 0f;
                         float targetSlip = 0f;
                         if (finalTorque > 0.08f && t > 0.08f)
                             targetSlip = Clamp(finalTorque * t * 0.028f * gearLeverage, 0f, 0.048f);
@@ -1237,56 +1265,44 @@ namespace RealManualGear
                             targetSlip = -0.014f;
                         _drivelineSlipOffset = Lerp(_drivelineSlipOffset, targetSlip, dt * 11f);
 
-                        float targetRpm = Clamp(mechRpm + _drivelineSlipOffset, 0.20f, 0.95f);
+                        float targetRpm = Clamp(mechRpm + _drivelineSlipOffset, 0.20f, 0.98f);
 
-                        // Launch Control clutch-bite RPM transition (smoothly settles from revved N RPM into 1st gear pull)
                         if (isLaunchActive)
                         {
                             float elapsed = 1.0f - Clamp(_launchBoostTimer / _launchBoostDuration, 0f, 1f);
                             float biteRpm = Lerp(_launchStartRpm * 0.90f, Math.Max(targetRpm, 0.58f), SmoothStep(0.0f, 0.45f, elapsed));
-                            targetRpm = Clamp(Math.Max(targetRpm, biteRpm), 0.25f, 0.95f);
-                        }
-                        else if (speedRatio >= 0.88f && rawThrottle > 0.65f && nativeRpm >= 0.96f)
-                        {
-                            // Sync gently if a specific car's native gear tops out slightly early
-                            targetRpm = Math.Max(targetRpm, 0.935f);
+                            targetRpm = Clamp(Math.Max(targetRpm, biteRpm), 0.25f, 0.98f);
                         }
 
-                        if (targetRpm >= 0.92f)
-                            isRedline = true;
+                        bool mustOverrideRpm = isBridgedGear || isLaunchActive || isLugging || (actualGear != _selectedGear);
+                        bool lowSpeedWheelspinSpike = (!mustOverrideRpm && speedRatio < 0.72f && nativeRpm > targetRpm + 0.14f);
 
-                        if (_upshiftBlendTimer > 0f)
+                        if (_upshiftBlendTimer > 0f && isBridgedGear)
                         {
-                            // Realistic 0.17s ease-out flywheel RPM drop on upshift (DCT/fast-MT feel)
                             _upshiftBlendTimer -= dt;
                             float u = 1.0f - Clamp(_upshiftBlendTimer / _upshiftBlendDuration, 0f, 1f);
                             float easeOut = 1.0f - (1.0f - u) * (1.0f - u);
                             _virtualRpm = Lerp(_upshiftStartRpm, targetRpm, easeOut);
-                            veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 0.955f);
+                            veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 0.97f);
+                        }
+                        else if (mustOverrideRpm || lowSpeedWheelspinSpike)
+                        {
+                            _upshiftBlendTimer = 0f;
+                            float rpmFollowRate = (targetRpm < _virtualRpm) ? 22f : 15f;
+                            _virtualRpm = Lerp(_virtualRpm, targetRpm, dt * rpmFollowRate);
+                            veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 0.97f);
                         }
                         else
                         {
-                            // Tight mechanical tracking (especially on decel) so gauge & sound stay synced with speed
-                            float rpmFollowRate = (targetRpm < _virtualRpm) ? 22f : 15f;
-                            _virtualRpm = Lerp(_virtualRpm, targetRpm, dt * rpmFollowRate);
-
-                            // When coasting off-throttle in the matching real gear without spike, avoid overwriting
-                            // veh.CurrentRPM so GTA V's native overrun backfire pops & flames trigger cleanly!
-                            bool allowNativeOverrun = (!isBridgedGear && !isLaunchActive && !isLugging
-                                && actualGear == _selectedGear && rawThrottle <= 0.04f
-                                && nativeRpm <= 0.975f && Math.Abs(nativeRpm - targetRpm) < 0.12f);
-
-                            if (!allowNativeOverrun)
-                            {
-                                if (isBridgedGear || isLaunchActive || isLugging || actualGear != _selectedGear || nativeRpm > targetRpm + 0.04f)
-                                {
-                                    veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 0.955f);
-                                }
-                                else
-                                {
-                                    veh.CurrentRPM = Clamp(Lerp(nativeRpm, _virtualRpm, 0.82f), 0.20f, 0.955f);
-                                }
-                            }
+                            // Normal matched-gear driving: DO NOT overwrite veh.CurrentRPM!
+                            // Letting GTA V's native RPM run freely up to 1.00 and drop natively guarantees
+                            // 100% identical native exhaust backfire & flame timing as Automatic (AT) mode!
+                            _upshiftBlendTimer = 0f;
+                            float displayTarget = Clamp(nativeRpm, 0.20f, 1.0f);
+                            if (displayTarget >= 0.92f)
+                                isRedline = true;
+                            float rpmFollowRate = (displayTarget < _virtualRpm) ? 24f : 18f;
+                            _virtualRpm = Lerp(_virtualRpm, displayTarget, dt * rpmFollowRate);
                         }
                     }
                 }

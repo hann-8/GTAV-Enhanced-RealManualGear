@@ -44,3 +44,8 @@
 - Removed manual particle spawning in favor of 100% authentic GTA V native backfire sound, flame size, and trigger timing.
 - Added a clean native shift passthrough window (`_nativeShiftTimer`) that sets `HighGear` & `NextGear` without instantly teleporting `CurrentGear` or locking `Clutch = 1.0`, allowing GTA's own `CTransmission` and `audVehicleAudioEntity` to execute real shift backfire bangs and flames.
 - Preserved `EngineTorqueMultiplier = 1.0` and native `CurrentRPM` during off-throttle coasting in matched gears so native overrun pops trigger just like vanilla Automatic mode.
+
+### v2.7 (True AT-Parity Native RPM & Delayed HighGear Downshift Trigger)
+- Fixed the exact two root causes preventing GTA V's native exhaust pops/flames in MT mode:
+  1. Removed the artificial `0.955` RPM ceiling and per-frame `CurrentRPM` overwrite in matched gears so native `CurrentRPM` freely reaches `0.98–1.00` and drops natively on shifts & lift-off (zero 44ms buzzing, 100% native backfire audio/flame timing).
+  2. Held `HighGear` at the previous gear for 3 ticks during downshifts while setting `NextGear = _selectedGear` & `Clutch = 0` so `HighGear` never silently clamps `CurrentGear` before `CTransmission::ChangeGear()` fires native exhaust backfires.

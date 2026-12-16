@@ -8,7 +8,7 @@ A custom **ScriptHookVDotNet Enhanced (SHVDN3)** manual transmission script engi
 
 ```text
 ├── src/
-│   └── RealManualGear.cs         # Core SHVDN3 C# manual transmission, gamepad steering & HUD (v2.6)
+│   └── RealManualGear.cs         # Core SHVDN3 C# manual transmission, gamepad steering & HUD (v2.7)
 ├── config/
 │   ├── RealManualGear.ini        # Hot-reloadable physics, controls, and HUD tuning
 │   └── ScriptHookVDotNet.ini     # SHVDN Enhanced reload & console hotkeys
