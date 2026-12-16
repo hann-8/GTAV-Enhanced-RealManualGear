@@ -31,3 +31,7 @@
 - Added speed- and RPM-aware throttle demand (`v^2` aero load shift + zero-cut above equilibrium across all gears) so lightly touching RT at high speed + high RPM naturally decelerates instead of continuing to climb.
 - Added unified nonlinear in-gear pumping engine braking (`gearRatio * RPM^2 * intakeVacuum`) across all cars for natural off-throttle deceleration.
 - Added smooth 0.17s ease-out flywheel RPM drop on upshifts and subtle driveline elasticity / unload dip.
+
+### v2.4 (Forza-Style Nonlinear Gamepad Steering)
+- Added `[Steering]` module active in both `AT` and `MT` on gamepad (cars & quadbikes; keyboard, motorcycles, pause, and mid-air untouched).
+- Implemented nonlinear power curve (`SteeringCurveExponent=2.0`) + center anti-jitter deadzone (`0.05`), speed-sensitive steering lock (`100%` < 40 km/h -> `38%` at 200+ km/h), drift counter-steer lock relaxation, and asymmetric turn-in vs return/counter-steer smoothing.

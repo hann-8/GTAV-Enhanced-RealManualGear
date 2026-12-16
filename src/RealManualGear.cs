@@ -42,6 +42,14 @@ namespace RealManualGear
         private float _highDragCoastAssist = 1.0f;        // Normalizes excessive mod aero-drag (e.g. GT-R50 drag=11.4)
         private bool _pulseRedlineMode = false;           // false = Soft steady limiter (default), true = Slow 4.5Hz pulse
 
+        // Gamepad Steering Tuning (v2.4 — Forza-style nonlinear + speed-sensitive + asymmetric damping)
+        // Works in BOTH Automatic (AT) and Manual (MT) modes on gamepad only (0% interference on keyboard)
+        private bool _enableGamepadSteering = true;
+        private float _steeringDeadzone = 0.05f;          // Small anti-jitter center deadzone (Hall-effect friendly)
+        private float _steeringCurveExponent = 2.0f;      // Nonlinear power curve (20% stick ≈ 4% lock, 100% stick = 100% lock)
+        private float _highSpeedSteerFactor = 0.38f;      // Effective max wheel lock at 200+ km/h (100% lock below 40 km/h)
+        private float _steeringSmoothness = 1.0f;         // Anti-twitch turn-in smoothing (fast return & counter-steer)
+
         // Controls
         private Keys _shiftUpKey = Keys.ShiftKey;
         private Keys _shiftDownKey = Keys.ControlKey;
@@ -68,6 +76,8 @@ namespace RealManualGear
         private int _maxGears = 6;
         private float _flatMaxVel = 45f;    // m/s
         private float _carDragCoeff = 3.0f; // Normalized handling.meta fInitialDragCoeff (e.g. 1.0 low drag, 11.4 GT-R50)
+        private float _carMaxSteerDeg = 38f;// Per-car max steering lock in degrees (from HandlingData.SteeringLock radians)
+        private float _smoothedSteerNorm = 0f;
         private float _virtualRpm = 0.22f;
 
         // Shift transitions & driveline elasticity state
@@ -184,6 +194,16 @@ namespace RealManualGear
                         TryParseFloat(v, out _highDragCoastAssist);
                     else if (k.Equals("RedlineMode", StringComparison.OrdinalIgnoreCase))
                         _pulseRedlineMode = v.Equals("Pulse", StringComparison.OrdinalIgnoreCase);
+                    else if (k.Equals("EnableGamepadSteering", StringComparison.OrdinalIgnoreCase))
+                        bool.TryParse(v, out _enableGamepadSteering);
+                    else if (k.Equals("SteeringDeadzone", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _steeringDeadzone);
+                    else if (k.Equals("SteeringCurveExponent", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _steeringCurveExponent);
+                    else if (k.Equals("HighSpeedSteerFactor", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _highSpeedSteerFactor);
+                    else if (k.Equals("SteeringSmoothness", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _steeringSmoothness);
                     else if (k.Equals("ShiftUpKey", StringComparison.OrdinalIgnoreCase))
                         Enum.TryParse(v, true, out _shiftUpKey);
                     else if (k.Equals("ShiftDownKey", StringComparison.OrdinalIgnoreCase))
@@ -210,6 +230,10 @@ namespace RealManualGear
                 _flywheelResponsiveness = Clamp(_flywheelResponsiveness, 0.5f, 1.8f);
                 _luggingStrength = Clamp(_luggingStrength, 0.0f, 1.5f);
                 _highDragCoastAssist = Clamp(_highDragCoastAssist, 0.0f, 1.5f);
+                _steeringDeadzone = Clamp(_steeringDeadzone, 0.0f, 0.25f);
+                _steeringCurveExponent = Clamp(_steeringCurveExponent, 1.0f, 3.2f);
+                _highSpeedSteerFactor = Clamp(_highSpeedSteerFactor, 0.20f, 1.0f);
+                _steeringSmoothness = Clamp(_steeringSmoothness, 0.0f, 2.5f);
             }
             catch { }
         }
@@ -241,6 +265,7 @@ namespace RealManualGear
             _blipTimer = 0f;
             _upshiftBlendTimer = 0f;
             _drivelineSlipOffset = 0f;
+            _smoothedSteerNorm = 0f;
             _downshiftSurgeTimer = 0f;
             _downshiftSurgeIntensity = 0f;
             _upshiftLatchTicks = 0;
@@ -501,14 +526,27 @@ namespace RealManualGear
                 _carDragCoeff = (rawDrag > 0f && rawDrag < 0.05f) ? (rawDrag * 10000f) : rawDrag;
                 _carDragCoeff = Clamp(_carDragCoeff, 0.5f, 25f);
 
+                // Read per-car max wheel steering lock (HandlingData.SteeringLock is in radians in SHVDN3)
+                float rawLock = veh.HandlingData.SteeringLock;
+                _carMaxSteerDeg = (rawLock > 0f && rawLock <= 2.2f) ? (rawLock * 57.29578f) : rawLock;
+                _carMaxSteerDeg = Clamp(_carMaxSteerDeg, 26f, 46f);
+                _smoothedSteerNorm = 0f;
+
                 _selectedGear = GuessGearForSpeed(forwardSpeed, _maxGears, _flatMaxVel);
                 _virtualRpm = Clamp(veh.CurrentRPM, 0.20f, 0.94f);
                 _prevForwardSpeed = forwardSpeed;
                 _hasMovedSinceLastStop = Math.Abs(forwardSpeed) > 2.2f;
             }
 
+            float dt = Clamp(Game.LastFrameTime, 0.001f, 0.05f);
+            bool usingGamepad = (Game.LastInputMethod == InputMethod.GamePad);
+
+            // Apply Forza-style nonlinear, speed-sensitive gamepad steering in BOTH AT & MT modes!
+            // (Zero interference on keyboard, motorcycles, pause menu, or mid-air stunt rolls)
+            ApplyGamepadSteering(veh, forwardSpeed, dt, usingGamepad);
+
             // =================================================================
-            // Automatic Mode (AT): zero physics/input interference + always-on HUD
+            // Automatic Mode (AT): zero gearbox/throttle interference + always-on HUD
             // =================================================================
             if (!_enabled)
             {
@@ -533,7 +571,6 @@ namespace RealManualGear
             // =================================================================
             // Manual Mode (MT)
             // =================================================================
-            float dt = Clamp(Game.LastFrameTime, 0.001f, 0.05f);
             int nowMs = Game.GameTime;
 
             // Decay short neutral-RPM memory (helps trigger Launch Control even if RT dips slightly on shift)
@@ -545,7 +582,6 @@ namespace RealManualGear
             }
 
             // Disable conflicting controller actions while driving in manual mode
-            bool usingGamepad = (Game.LastInputMethod == InputMethod.GamePad);
             if (usingGamepad)
             {
                 Game.DisableControlThisFrame((Control)_shiftUpButton);
@@ -1178,6 +1214,92 @@ namespace RealManualGear
                 string gearStr = (_selectedGear == -1) ? "R" : (_selectedGear == 0 ? "N" : _selectedGear.ToString());
                 DrawHud(Math.Abs(forwardSpeed), gearStr, Clamp(_virtualRpm, 0.18f, 1.0f), true, isRedline, isLugging, isLaunchActive, isPowerband);
             }
+        }
+
+        // =====================================================================
+        // Forza-Style Nonlinear, Speed-Sensitive, Asymmetrically Damped Gamepad Steering
+        // - Center precision: power curve (|x|^gamma) + anti-jitter deadzone
+        // - Full low-speed lock (< 40 km/h), progressively tightened high-speed lock (200+ km/h)
+        // - Automatic drift counter-steer lock relaxation so opposite-lock saves always work
+        // - Asymmetric smoothing: calm anti-twitch turn-in, snappy return-to-center & counter-steer
+        // =====================================================================
+        private void ApplyGamepadSteering(Vehicle veh, float forwardSpeed, float dt, bool usingGamepad)
+        {
+            if (!_enableGamepadSteering || !usingGamepad || Game.IsPaused || veh.IsInAir)
+            {
+                _smoothedSteerNorm = 0f;
+                return;
+            }
+
+            // Leave motorcycles native so rider lean mechanics stay untouched
+            if (!(veh.Model.IsCar || veh.Model.IsQuadBike))
+            {
+                _smoothedSteerNorm = 0f;
+                return;
+            }
+
+            // Intercept native left-stick steering so arcade GTA steering doesn't fight our smooth wheel angle
+            Game.DisableControlThisFrame(Control.VehicleMoveLeftRight);
+            Game.DisableControlThisFrame(Control.VehicleMoveLeftOnly);
+            Game.DisableControlThisFrame(Control.VehicleMoveRightOnly);
+
+            // GTA VehicleMoveLeftRight: -1 = Left, +1 = Right.
+            // SHVDN3 Vehicle.SteeringAngle (deg) & SteeringScale (-1..1): + = Left, - = Right.
+            float rawStick = Game.GetDisabledControlValueNormalized(Control.VehicleMoveLeftRight);
+            float rawSteer = -rawStick;
+            float absRaw = Math.Abs(rawSteer);
+
+            float normInput = 0f;
+            if (absRaw > _steeringDeadzone)
+            {
+                float mag = Clamp((absRaw - _steeringDeadzone) / Math.Max(0.05f, 1.0f - _steeringDeadzone), 0f, 1.0f);
+                normInput = Math.Sign(rawSteer) * mag;
+            }
+
+            // 1) Nonlinear power curve: ultra-fine micro-adjustments near center, full 100% at outer edge
+            float curved = Math.Sign(normInput) * (float)Math.Pow(Math.Abs(normInput), _steeringCurveExponent);
+
+            // 2) Speed-sensitive max lock: 100% lock below 40 km/h (11 m/s), easing down to HighSpeedSteerFactor at 200 km/h (55 m/s)
+            float absSpeed = Math.Abs(forwardSpeed);
+            float speedFrac = SmoothStep(11.0f, 55.0f, absSpeed);
+            float speedScale = Lerp(1.0f, _highSpeedSteerFactor, speedFrac);
+
+            // 3) Drift counter-steer allowance: if rear slides out and driver steers opposite-lock, restore extra lock!
+            if (forwardSpeed > 8.0f && Math.Abs(curved) > 0.08f)
+            {
+                float rightSpeed = Vector3.Dot(veh.Velocity, veh.RightVector);
+                float slipDeg = (float)(Math.Atan2(Math.Abs(rightSpeed), forwardSpeed) * 57.29578);
+                bool isCounterSteering = (curved * rightSpeed) < 0f;
+                if (isCounterSteering && slipDeg > 5.0f)
+                {
+                    float driftBlend = SmoothStep(5.0f, 18.0f, slipDeg);
+                    speedScale = Lerp(speedScale, Math.Max(speedScale, 0.88f), driftBlend);
+                }
+            }
+
+            float targetSteerNorm = Clamp(curved * speedScale, -1.0f, 1.0f);
+
+            // 4) Asymmetric smoothing: calm anti-twitch turn-in, noticeably faster return-to-center / direction reversal
+            if (_steeringSmoothness <= 0.01f)
+            {
+                _smoothedSteerNorm = targetSteerNorm;
+            }
+            else
+            {
+                bool returningOrReversing = (Math.Abs(targetSteerNorm) < Math.Abs(_smoothedSteerNorm))
+                    || (targetSteerNorm * _smoothedSteerNorm < 0f);
+                float turnInRate = Lerp(11.5f, 6.2f, speedFrac) / _steeringSmoothness;
+                float returnRate = 17.5f / Math.Max(0.45f, _steeringSmoothness * 0.85f);
+                float rate = returningOrReversing ? returnRate : turnInRate;
+                _smoothedSteerNorm = Lerp(_smoothedSteerNorm, targetSteerNorm, dt * rate);
+            }
+
+            if (Math.Abs(_smoothedSteerNorm) < 0.001f && Math.Abs(targetSteerNorm) < 0.001f)
+                _smoothedSteerNorm = 0f;
+
+            // Write BOTH SteeringScale (interior wheel/hands animation) and exact physical SteeringAngle (degrees)
+            veh.SteeringScale = Clamp(_smoothedSteerNorm, -1.0f, 1.0f);
+            veh.SteeringAngle = _smoothedSteerNorm * _carMaxSteerDeg;
         }
 
         private void DrawHud(float speedMs, string gearStr, float rpm, bool isManual, bool isRedline, bool isLugging, bool isLaunchActive, bool isPowerband)

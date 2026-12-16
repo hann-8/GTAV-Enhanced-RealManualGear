@@ -8,7 +8,7 @@ A custom **ScriptHookVDotNet Enhanced (SHVDN3)** manual transmission script engi
 
 ```text
 ├── src/
-│   └── RealManualGear.cs         # Core SHVDN3 C# manual transmission & HUD engine (v2.3)
+│   └── RealManualGear.cs         # Core SHVDN3 C# manual transmission, gamepad steering & HUD (v2.4)
 ├── config/
 │   ├── RealManualGear.ini        # Hot-reloadable physics, controls, and HUD tuning
 │   └── ScriptHookVDotNet.ini     # SHVDN Enhanced reload & console hotkeys
@@ -20,7 +20,12 @@ A custom **ScriptHookVDotNet Enhanced (SHVDN3)** manual transmission script engi
     └── SESSION_PROVENANCE.md     # Version history & design notes
 ```
 
-## Core Features (v2.3)
+## Core Features (v2.4)
+
+- **Forza-Style Nonlinear Gamepad Steering** (active in both `AT` and `MT`, gamepad-only, zero interference on keyboard/motorcycles/mid-air):
+  - Nonlinear power curve (`SteeringCurveExponent=2.0`) + anti-jitter center deadzone (`SteeringDeadzone=0.05`) for effortless micro-adjustments while retaining 100% full lock at outer throw.
+  - Speed-sensitive max lock (`100%` below 40 km/h easing to `HighSpeedSteerFactor=0.38` at 200+ km/h) with automatic drift counter-steer lock relaxation.
+  - Asymmetric rate smoothing (`SteeringSmoothness=1.0`): calm anti-twitch turn-in with snappy return-to-center and counter-steer.
 
 - **Realistic Flywheel & In-Gear RPM Dynamics**:
   - **Neutral flywheel physics**: Nonlinear free-revving (~0.5s full-throttle rev-up building momentum into mid/high RPM; ~1.5s asymmetric coast-down — crisp vacuum drop at high RPM tapering into soft ECU idle catch).
