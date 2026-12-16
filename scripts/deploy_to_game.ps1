@@ -6,7 +6,6 @@ param(
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
-& "$repoRoot\mods\RealManualGear\build.ps1" -GameDir $GameDir -DeployConfig -DeployAssets
 & "$repoRoot\mods\SoundSwap\build.ps1" -GameDir $GameDir
 
 if ($DeployGameConfigs) {
@@ -28,4 +27,4 @@ if ($DeployGameConfigs) {
     }
 }
 
-Write-Host "All mods built & deployed to $GameDir. Press Insert in-game to hot-reload."
+Write-Host "SoundSwap & configs deployed to $GameDir."

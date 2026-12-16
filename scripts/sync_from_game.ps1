@@ -6,8 +6,6 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 
 $pairs = @(
-    @{ Src = "$GameDir\scripts\RealManualGear.ini";            Dst = "$repoRoot\mods\RealManualGear\RealManualGear.ini" },
-    @{ Src = "$GameDir\scripts\ManualGear\GearShift.wav";      Dst = "$repoRoot\mods\RealManualGear\assets\GearShift.wav" },
     @{ Src = "$GameDir\menyooStuff\menyooConfig.ini";          Dst = "$repoRoot\configs\menyooConfig.ini" },
     @{ Src = "$GameDir\menyooStuff\AddedVehicleModels.xml";    Dst = "$repoRoot\configs\AddedVehicleModels.xml" },
     @{ Src = "$GameDir\newmods\common\data\dlclist.xml";       Dst = "$repoRoot\configs\dlclist.xml" },
