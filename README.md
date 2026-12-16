@@ -8,7 +8,7 @@ A custom **ScriptHookVDotNet Enhanced (SHVDN3)** manual transmission script engi
 
 ```text
 ├── src/
-│   └── RealManualGear.cs         # Core SHVDN3 C# manual transmission, gamepad steering & backfire FX (v2.5)
+│   └── RealManualGear.cs         # Core SHVDN3 C# manual transmission, gamepad steering & HUD (v2.6)
 ├── config/
 │   ├── RealManualGear.ini        # Hot-reloadable physics, controls, and HUD tuning
 │   └── ScriptHookVDotNet.ini     # SHVDN Enhanced reload & console hotkeys
@@ -20,11 +20,10 @@ A custom **ScriptHookVDotNet Enhanced (SHVDN3)** manual transmission script engi
     └── SESSION_PROVENANCE.md     # Version history & design notes
 ```
 
-## Core Features (v2.5)
+## Core Features (v2.6)
 
-- **Authentic Exhaust Backfire Pops & Multi-Pipe Flames** (`[Backfire]`):
-  - Enables native `ENABLE_VEHICLE_EXHAUST_POPS` and introduces a brief 3-frame (~50ms) shift/ignition-cut pulse (`CurrentGear != NextGear`, `Clutch=0`, `Throttle=0`) on high-speed downshifts (`>= 60%` target ratio) and high-RPM hard upshifts (`>= 78%` RPM) so each vehicle's own engine sound pack fires its real recorded backfire/pop audio.
-  - Caches all vehicle exhaust bones (`exhaust` through `exhaust_8`) and spawns synchronized native `veh_backfire` flames plus 1–2 crisp overrun crackle pops on aggressive high-speed downshifts and abrupt high-RPM lift-off (completely quiet during low-RPM daily driving).
+- **100% Native Exhaust Backfire & Flame Preservation** (`EnableNativeExhaustPops=true`):
+  - Zero fake particles or synthetic WAVs — opens a clean native shift passthrough window (`HighGear`/`NextGear` without teleporting `CurrentGear` or forcing `Clutch=1.0`) and preserves native off-throttle overrun RPM/torque so GTA V's own `CTransmission` and vehicle sound packs fire their authentic built-in backfire pops and exhaust flames at exact native timing.
 
 - **Forza-Style Nonlinear Gamepad Steering** (active in both `AT` and `MT`, gamepad-only, zero interference on keyboard/motorcycles/mid-air):
   - Nonlinear power curve (`SteeringCurveExponent=2.0`) + anti-jitter center deadzone (`SteeringDeadzone=0.05`) for effortless micro-adjustments while retaining 100% full lock at outer throw.

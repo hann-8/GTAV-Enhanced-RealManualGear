@@ -39,3 +39,8 @@
 ### v2.5 (Exhaust Backfire Pops & Bone-Aligned Exhaust Flames)
 - Added `ENABLE_VEHICLE_EXHAUST_POPS` + 3-frame (~50ms) native shift/ignition-cut window on high-speed downshifts & high-RPM upshifts to wake each sound pack's recorded backfire audio.
 - Added automatic multi-exhaust bone caching (`exhaust`..`exhaust_8`) with synchronized native `core` / `veh_backfire` exhaust flames and follow-up overrun pops on high-speed downshifts and abrupt high-RPM throttle lift-off.
+
+### v2.6 (Pure Native Shift-Cycle & Overrun Exhaust Backfire Preservation)
+- Removed manual particle spawning in favor of 100% authentic GTA V native backfire sound, flame size, and trigger timing.
+- Added a clean native shift passthrough window (`_nativeShiftTimer`) that sets `HighGear` & `NextGear` without instantly teleporting `CurrentGear` or locking `Clutch = 1.0`, allowing GTA's own `CTransmission` and `audVehicleAudioEntity` to execute real shift backfire bangs and flames.
+- Preserved `EngineTorqueMultiplier = 1.0` and native `CurrentRPM` during off-throttle coasting in matched gears so native overrun pops trigger just like vanilla Automatic mode.

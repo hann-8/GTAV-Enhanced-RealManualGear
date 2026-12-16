@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
@@ -51,9 +50,10 @@ namespace RealManualGear
         private float _highSpeedSteerFactor = 0.38f;      // Effective max wheel lock at 200+ km/h (100% lock below 40 km/h)
         private float _steeringSmoothness = 1.0f;         // Anti-twitch turn-in smoothing (fast return & counter-steer)
 
-        // Exhaust Backfire Pops & Flames (v2.5)
-        private bool _enableBackfireEffects = true;       // Real shift-cut audio wake + native exhaust bone flames
-        private float _backfireIntensity = 1.0f;          // Flame scale & overrun pop probability multiplier (0.5~1.5)
+        // Native Exhaust Backfire Preservation (v2.6)
+        // Instead of spawning fake flames/sounds, lets GTA V's own CTransmission & audVehicleAudioEntity
+        // execute real native shift cycles and high-RPM overrun pops with 100% authentic sound & flames!
+        private bool _enableNativeExhaustPops = true;
 
         // Controls
         private Keys _shiftUpKey = Keys.ShiftKey;
@@ -110,24 +110,9 @@ namespace RealManualGear
         private float _prevForwardSpeed = 0f;
         private int _lastManualStopUpshiftMs = -10000;
 
-        // Backfire & shift-cut audio/PTFX state
-        private static readonly string[] ExhaustBoneNames = new string[]
-        {
-            "exhaust", "exhaust_2", "exhaust_3", "exhaust_4",
-            "exhaust_5", "exhaust_6", "exhaust_7", "exhaust_8"
-        };
-        private readonly List<int> _exhaustBones = new List<int>();
-        private readonly Random _rng = new Random();
-        private bool _ptfxRequested = false;
-        private int _shiftCutTicks = 0;
-        private int _shiftCutPrevGear = 1;
-        private float _shiftCutRpm = 0.85f;
-        private int _pendingOverrunPops = 0;
-        private float _overrunPopTimer = 0f;
-        private float _overrunPopScale = 0.8f;
-        private float _prevThrottle = 0f;
-        private float _highThrottleHoldTime = 0f;
-        private int _lastLiftPopMs = -10000;
+        // Native shift passthrough window (lets GTA CTransmission execute real shift clutch/backfire/flames)
+        private float _nativeShiftTimer = 0f;
+        private bool _nativeShiftIsDownshift = false;
 
         // Input debounce
         private int _lastShiftTimeMs = 0;
@@ -228,10 +213,8 @@ namespace RealManualGear
                         TryParseFloat(v, out _highSpeedSteerFactor);
                     else if (k.Equals("SteeringSmoothness", StringComparison.OrdinalIgnoreCase))
                         TryParseFloat(v, out _steeringSmoothness);
-                    else if (k.Equals("EnableBackfireEffects", StringComparison.OrdinalIgnoreCase))
-                        bool.TryParse(v, out _enableBackfireEffects);
-                    else if (k.Equals("BackfireIntensity", StringComparison.OrdinalIgnoreCase))
-                        TryParseFloat(v, out _backfireIntensity);
+                    else if (k.Equals("EnableNativeExhaustPops", StringComparison.OrdinalIgnoreCase))
+                        bool.TryParse(v, out _enableNativeExhaustPops);
                     else if (k.Equals("ShiftUpKey", StringComparison.OrdinalIgnoreCase))
                         Enum.TryParse(v, true, out _shiftUpKey);
                     else if (k.Equals("ShiftDownKey", StringComparison.OrdinalIgnoreCase))
@@ -262,7 +245,6 @@ namespace RealManualGear
                 _steeringCurveExponent = Clamp(_steeringCurveExponent, 1.0f, 3.2f);
                 _highSpeedSteerFactor = Clamp(_highSpeedSteerFactor, 0.20f, 1.0f);
                 _steeringSmoothness = Clamp(_steeringSmoothness, 0.0f, 2.5f);
-                _backfireIntensity = Clamp(_backfireIntensity, 0.0f, 2.0f);
             }
             catch { }
         }
@@ -295,11 +277,8 @@ namespace RealManualGear
             _upshiftBlendTimer = 0f;
             _drivelineSlipOffset = 0f;
             _smoothedSteerNorm = 0f;
-            _shiftCutTicks = 0;
-            _pendingOverrunPops = 0;
-            _overrunPopTimer = 0f;
-            _prevThrottle = 0f;
-            _highThrottleHoldTime = 0f;
+            _nativeShiftTimer = 0f;
+            _nativeShiftIsDownshift = false;
             _downshiftSurgeTimer = 0f;
             _downshiftSurgeIntensity = 0f;
             _upshiftLatchTicks = 0;
@@ -566,12 +545,10 @@ namespace RealManualGear
                 _carMaxSteerDeg = Clamp(_carMaxSteerDeg, 26f, 46f);
                 _smoothedSteerNorm = 0f;
 
-                // Enable native GTA exhaust pops & cache all exhaust pipe bone indices for backfire flames
-                CacheExhaustBones(veh);
-                if (_enableBackfireEffects)
+                // Ensure GTA V's own native exhaust backfire pops & flames stay enabled
+                if (_enableNativeExhaustPops)
                 {
                     try { Function.Call(Hash.ENABLE_VEHICLE_EXHAUST_POPS, veh, true); } catch { }
-                    RequestBackfirePtfx();
                 }
 
                 _selectedGear = GuessGearForSpeed(forwardSpeed, _maxGears, _flatMaxVel);
@@ -668,20 +645,19 @@ namespace RealManualGear
                     // Smooth flywheel clutch-drop transition on forward upshifts (no instant cliff drop)
                     if (prev >= 1 && forwardSpeed > 3.0f)
                     {
-                        float prevRpm = _virtualRpm;
-                        _upshiftStartRpm = prevRpm;
+                        _upshiftStartRpm = _virtualRpm;
                         _upshiftBlendDuration = 0.17f;
                         _upshiftBlendTimer = _upshiftBlendDuration;
 
-                        // High-RPM hard upshift bang! (triggers native sound-pack shift pop + crisp exhaust flash)
-                        float curGas = Game.GetControlValueNormalized(Control.VehicleAccelerate);
-                        if (_enableBackfireEffects && _backfireIntensity > 0.05f && prevRpm >= 0.78f && curGas > 0.55f && forwardSpeed > 8.0f)
+                        // If upshifting at high speed/RPM where GTA can natively engage the next gear,
+                        // open a brief native shift window so GTA's own CTransmission triggers native upshift backfire!
+                        float prevNativeTop = GetRawNativeGearTopSpeed(prev, _maxGears, _flatMaxVel);
+                        if (_enableNativeExhaustPops && forwardSpeed >= prevNativeTop * 0.72f)
                         {
-                            _shiftCutPrevGear = prev;
-                            _shiftCutTicks = 3;
-                            _shiftCutRpm = Clamp(prevRpm + 0.04f, 0.84f, 0.98f);
-                            float flameScale = Lerp(0.75f, 1.12f, Clamp((prevRpm - 0.78f) / 0.18f, 0f, 1f)) * _backfireIntensity;
-                            TriggerExhaustFlame(veh, flameScale, false);
+                            _nativeShiftTimer = 0.22f;
+                            _nativeShiftIsDownshift = false;
+                            veh.HighGear = _selectedGear;
+                            veh.NextGear = _selectedGear;
                         }
                     }
                     else
@@ -750,26 +726,16 @@ namespace RealManualGear
                             _downshiftSurgeTimer = 0f;
                         }
 
-                        // High-speed downshift backfire pops & flames!
-                        // Sends a 3-frame native gear-shift + ignition-cut pulse to wake the car's own sound pack backfire,
-                        // spawns exhaust bone flames, and queues 1~2 crisp overrun crackles on aggressive high-speed downshifts.
-                        if (_enableBackfireEffects && _backfireIntensity > 0.05f && newRatio >= 0.60f && forwardSpeed > 8.5f)
+                        // Let GTA V's OWN CTransmission execute the real downshift clutch transition!
+                        // Setting HighGear & NextGear without instantly teleporting CurrentGear / Clutch=1.0
+                        // allows GTA's native audVehicleAudioEntity to trigger the car's authentic built-in
+                        // downshift backfire sound & exhaust flame at exact native timing.
+                        if (_enableNativeExhaustPops && veh.CurrentGear > _selectedGear && forwardSpeed > 6.0f)
                         {
-                            float intensity = Clamp((newRatio - 0.60f) / 0.45f, 0.15f, 1.0f);
-                            _shiftCutPrevGear = prev;
-                            _shiftCutTicks = 3;
-                            _shiftCutRpm = Clamp(0.82f + 0.16f * intensity, 0.82f, 0.985f);
-
-                            float flameScale = Lerp(0.72f, 1.22f, intensity) * _backfireIntensity;
-                            TriggerExhaustFlame(veh, flameScale, false);
-
-                            // Queue 1~2 crisp follow-up overrun crackles on high-speed downshifts (e.g. 4->3 / 3->2)
-                            if (newRatio >= 0.74f)
-                            {
-                                _pendingOverrunPops = (newRatio >= 0.90f) ? 2 : 1;
-                                _overrunPopTimer = 0.13f + (float)_rng.NextDouble() * 0.07f;
-                                _overrunPopScale = flameScale * 0.78f;
-                            }
+                            _nativeShiftTimer = 0.24f;
+                            _nativeShiftIsDownshift = true;
+                            veh.HighGear = _selectedGear;
+                            veh.NextGear = _selectedGear;
                         }
                     }
                 }
@@ -924,19 +890,25 @@ namespace RealManualGear
                 int actualGear = veh.CurrentGear;
                 float nativeRpm = veh.CurrentRPM;
 
-                // Brief ~50ms (3-tick) native shift/ignition-cut pulse so GTA's audVehicleAudioEntity
-                // recognizes the high-RPM gearshift and fires the car's own recorded backfire pop sound!
-                bool inShiftCut = false;
-                if (_shiftCutTicks > 0)
+                // Native shift passthrough window:
+                // While GTA's own CTransmission is actively executing our requested shift (CurrentGear -> NextGear),
+                // do NOT teleport CurrentGear or force Clutch = 1.0f! This preserves GTA V's 100% authentic
+                // native shift backfire pops, overrun crackles, and exhaust flames.
+                bool inNativeShift = false;
+                if (_nativeShiftTimer > 0f)
                 {
-                    _shiftCutTicks--;
-                    inShiftCut = true;
-                    veh.CurrentGear = _shiftCutPrevGear;
-                    veh.NextGear = _selectedGear;
-                    veh.Clutch = 0.0f;
-                    veh.Throttle = 0.0f;
-                    veh.CurrentRPM = _shiftCutRpm;
-                    actualGear = _selectedGear;
+                    _nativeShiftTimer -= dt;
+                    if (actualGear == _selectedGear && veh.Clutch >= 0.85f)
+                    {
+                        // GTA finished the real shift cleanly!
+                        _nativeShiftTimer = 0f;
+                    }
+                    else if (_nativeShiftTimer > 0f)
+                    {
+                        inNativeShift = true;
+                        veh.NextGear = _selectedGear;
+                        // On high-RPM downshifts, keep HighGear = _selectedGear so GTA finishes shifting immediately
+                    }
                 }
 
                 // =============================================================
@@ -945,11 +917,11 @@ namespace RealManualGear
                 float gearRatioCorrection = 1.0f;
                 bool isBridgedGear = false;
 
-                if (!inShiftCut)
+                if (!inNativeShift)
                 {
                     if (actualGear > _selectedGear)
                     {
-                        // Player downshifted below GTA's current gear -> snap immediately
+                        // Safety fallback if native shift window timed out
                         veh.CurrentGear = _selectedGear;
                         veh.NextGear = _selectedGear;
                         veh.Clutch = 1.0f;
@@ -1046,27 +1018,19 @@ namespace RealManualGear
                     _launchBoostTimer = 0f;
 
                     float overspeed = forwardSpeed - (gearTop * 1.06f);
-                    if (!inShiftCut)
+                    if (!inNativeShift)
                     {
                         float redTarget = ComputeRedlineRpm(nowMs, (rawThrottle > 0.2f) ? 0.950f : 0.935f);
                         _virtualRpm = Lerp(_virtualRpm, redTarget, dt * 10f);
                         veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.96f);
                     }
-                    veh.EngineTorqueMultiplier = 0.0f;
-
-                    // Also execute queued follow-up overrun pops during high-speed downshift deceleration!
-                    if (_enableBackfireEffects && _backfireIntensity > 0.05f && _pendingOverrunPops > 0 && rawThrottle < 0.45f)
+                    else
                     {
-                        _overrunPopTimer -= dt;
-                        if (_overrunPopTimer <= 0f)
-                        {
-                            _pendingOverrunPops--;
-                            veh.Throttle = 0.0f;
-                            TriggerExhaustFlame(veh, _overrunPopScale, true);
-                            _overrunPopTimer = 0.14f + (float)_rng.NextDouble() * 0.10f;
-                            _overrunPopScale *= 0.84f;
-                        }
+                        // During native downshift transition into overspeed, let GTA's own RPM & exhaust backfire play out!
+                        _virtualRpm = Lerp(_virtualRpm, Clamp(nativeRpm, 0.30f, 0.96f), dt * 18f);
                     }
+                    // Keep EngineTorqueMultiplier at 1.0 when off-throttle so native overrun/exhaust pops stay alive!
+                    veh.EngineTorqueMultiplier = (rawThrottle > 0.05f) ? 0.0f : 1.0f;
 
                     if (veh.IsOnAllWheels && overspeed > 0f && _engineBrakingStrength > 0.01f)
                     {
@@ -1222,15 +1186,15 @@ namespace RealManualGear
                     }
 
                     // Combine all torque layers cleanly
-                    // Bypass lowGearDamp during active downshift surge so 3->2 overtaking hits full power immediately
+                    // Keep EngineTorqueMultiplier at 1.0 when completely off-throttle so GTA V's native
+                    // overrun engine audio & exhaust backfire pops are never muted/suppressed!
                     float activeLowGearDamp = (_downshiftSurgeTimer > 0f) ? 1.0f : lowGearDamp;
                     float finalTorque = powerbandMult * gearRatioCorrection * dragTorqueComp * pedalFactor * activeLowGearDamp * cruiseFactor * surgeBonus * launchMult;
                     if (isLaunchActive)
                     {
-                        // During Launch Control, bypass gentle low-RPM cruise floor so N->1 launch truly rockets off the line!
                         finalTorque = Math.Max(finalTorque, 1.05f * Clamp(rawThrottle, 0.55f, 1.0f) * launchMult);
                     }
-                    veh.EngineTorqueMultiplier = Clamp(finalTorque, 0.0f, 2.5f);
+                    veh.EngineTorqueMultiplier = (rawThrottle <= 0.03f && !isLaunchActive) ? 1.0f : Clamp(finalTorque, 0.0f, 2.5f);
 
                     // Soft engine drag when completely off throttle near redline
                     if (_selectedGear < _maxGears && speedRatio > 0.96f && rawThrottle <= 0.08f && veh.IsOnAllWheels && forwardSpeed > 5f)
@@ -1239,63 +1203,14 @@ namespace RealManualGear
                         veh.Velocity = veh.Velocity - (veh.ForwardVector * gentleDrag);
                     }
 
-                    // High-RPM lift-off overrun backfire & queued downshift crackles
-                    if (_enableBackfireEffects && _backfireIntensity > 0.05f)
-                    {
-                        // Track sustained hard pull before abrupt throttle lift-off
-                        if (rawThrottle > 0.65f && mechRpm >= 0.72f)
-                            _highThrottleHoldTime = Math.Min(_highThrottleHoldTime + dt, 2.0f);
-                        else if (rawThrottle > 0.15f)
-                            _highThrottleHoldTime = Math.Max(0f, _highThrottleHoldTime - dt * 2f);
-
-                        // Abrupt high-RPM throttle lift-off -> crisp overrun pop & flame
-                        if (_prevThrottle > 0.45f && rawThrottle < 0.06f && _highThrottleHoldTime >= 0.22f && mechRpm >= 0.72f && forwardSpeed > 8f && (nowMs - _lastLiftPopMs) >= 850)
-                        {
-                            _lastLiftPopMs = nowMs;
-                            _highThrottleHoldTime = 0f;
-                            veh.Throttle = 0.0f;
-                            veh.CurrentRPM = Clamp(mechRpm + 0.06f, 0.80f, 0.96f);
-                            float liftScale = Lerp(0.68f, 1.05f, Clamp((mechRpm - 0.72f) / 0.24f, 0f, 1f)) * _backfireIntensity;
-                            TriggerExhaustFlame(veh, liftScale, false);
-                            _pendingOverrunPops = Math.Max(_pendingOverrunPops, 1);
-                            _overrunPopTimer = 0.16f + (float)_rng.NextDouble() * 0.09f;
-                            _overrunPopScale = liftScale * 0.75f;
-                        }
-
-                        // Execute queued overrun crackle pops while decelerating at high RPM
-                        if (_pendingOverrunPops > 0)
-                        {
-                            if (rawThrottle > 0.45f || mechRpm < 0.56f || forwardSpeed < 6f)
-                            {
-                                _pendingOverrunPops = 0;
-                            }
-                            else
-                            {
-                                _overrunPopTimer -= dt;
-                                if (_overrunPopTimer <= 0f)
-                                {
-                                    _pendingOverrunPops--;
-                                    veh.Throttle = 0.0f;
-                                    // Brief native pop nudge on overrun
-                                    if (!inShiftCut && _shiftCutTicks == 0)
-                                    {
-                                        veh.CurrentRPM = Clamp(Math.Max(_virtualRpm, 0.86f), 0.82f, 0.97f);
-                                    }
-                                    TriggerExhaustFlame(veh, _overrunPopScale, true);
-                                    _overrunPopTimer = 0.14f + (float)_rng.NextDouble() * 0.11f;
-                                    _overrunPopScale *= 0.82f;
-                                }
-                            }
-                        }
-                    }
-
                     // =============================================================
-                    // Smooth, Speed-Anchored RPM + Shift Transitions + Driveline Elasticity
+                    // Smooth, Speed-Anchored RPM + Native Shift & Overrun Passthrough
                     // =============================================================
-                    if (inShiftCut)
+                    if (inNativeShift)
                     {
-                        // Preserve the 3-frame shift-cut RPM pulse for GTA's audio engine
-                        _virtualRpm = Lerp(_virtualRpm, _shiftCutRpm, dt * 16f);
+                        // Let GTA V's own CTransmission & audVehicleAudioEntity drive RPM & exhaust pops natively!
+                        float targetShiftRpm = _nativeShiftIsDownshift ? Math.Max(nativeRpm, mechRpm) : Clamp(nativeRpm, 0.22f, 0.96f);
+                        _virtualRpm = Lerp(_virtualRpm, Clamp(targetShiftRpm, 0.22f, 0.96f), dt * 18f);
                     }
                     else if (_selectedGear < _maxGears && speedRatio >= 0.98f)
                     {
@@ -1355,18 +1270,26 @@ namespace RealManualGear
                             float rpmFollowRate = (targetRpm < _virtualRpm) ? 22f : 15f;
                             _virtualRpm = Lerp(_virtualRpm, targetRpm, dt * rpmFollowRate);
 
-                            if (isBridgedGear || isLaunchActive || isLugging || actualGear != _selectedGear || nativeRpm > targetRpm + 0.04f)
+                            // When coasting off-throttle in the matching real gear without spike, avoid overwriting
+                            // veh.CurrentRPM so GTA V's native overrun backfire pops & flames trigger cleanly!
+                            bool allowNativeOverrun = (!isBridgedGear && !isLaunchActive && !isLugging
+                                && actualGear == _selectedGear && rawThrottle <= 0.04f
+                                && nativeRpm <= 0.975f && Math.Abs(nativeRpm - targetRpm) < 0.12f);
+
+                            if (!allowNativeOverrun)
                             {
-                                veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 0.955f);
-                            }
-                            else
-                            {
-                                veh.CurrentRPM = Clamp(Lerp(nativeRpm, _virtualRpm, 0.82f), 0.20f, 0.955f);
+                                if (isBridgedGear || isLaunchActive || isLugging || actualGear != _selectedGear || nativeRpm > targetRpm + 0.04f)
+                                {
+                                    veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 0.955f);
+                                }
+                                else
+                                {
+                                    veh.CurrentRPM = Clamp(Lerp(nativeRpm, _virtualRpm, 0.82f), 0.20f, 0.955f);
+                                }
                             }
                         }
                     }
                 }
-                _prevThrottle = rawThrottle;
             }
 
             _prevForwardSpeed = forwardSpeed;
@@ -1462,89 +1385,6 @@ namespace RealManualGear
             // Write BOTH SteeringScale (interior wheel/hands animation) and exact physical SteeringAngle (degrees)
             veh.SteeringScale = Clamp(_smoothedSteerNorm, -1.0f, 1.0f);
             veh.SteeringAngle = _smoothedSteerNorm * _carMaxSteerDeg;
-        }
-
-        // =====================================================================
-        // Exhaust Bone Caching & Native Backfire Flame PTFX ("core" / "veh_backfire")
-        // =====================================================================
-        private void CacheExhaustBones(Vehicle veh)
-        {
-            _exhaustBones.Clear();
-            if (veh == null || !veh.Exists()) return;
-
-            for (int i = 0; i < ExhaustBoneNames.Length; i++)
-            {
-                try
-                {
-                    int idx = Function.Call<int>(Hash.GET_ENTITY_BONE_INDEX_BY_NAME, veh, ExhaustBoneNames[i]);
-                    if (idx >= 0 && !_exhaustBones.Contains(idx))
-                        _exhaustBones.Add(idx);
-                }
-                catch { }
-            }
-        }
-
-        private bool RequestBackfirePtfx()
-        {
-            try
-            {
-                if (Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, "core"))
-                    return true;
-                if (!_ptfxRequested)
-                {
-                    Function.Call(Hash.REQUEST_NAMED_PTFX_ASSET, "core");
-                    _ptfxRequested = true;
-                }
-                return Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, "core");
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private void TriggerExhaustFlame(Vehicle veh, float scale, bool singleRandomPipe)
-        {
-            if (!_enableBackfireEffects || veh == null || !veh.Exists() || _exhaustBones.Count == 0)
-                return;
-            if (!RequestBackfirePtfx())
-                return;
-
-            scale = Clamp(scale, 0.45f, 1.65f);
-
-            try
-            {
-                if (singleRandomPipe && _exhaustBones.Count > 1)
-                {
-                    int boneIdx = _exhaustBones[_rng.Next(_exhaustBones.Count)];
-                    Function.Call(Hash.USE_PARTICLE_FX_ASSET, "core");
-                    Function.Call<bool>(
-                        Hash.START_PARTICLE_FX_NON_LOOPED_ON_ENTITY_BONE,
-                        "veh_backfire", veh,
-                        0f, 0f, 0f,
-                        0f, 0f, 0f,
-                        boneIdx, scale,
-                        false, false, false
-                    );
-                }
-                else
-                {
-                    for (int i = 0; i < _exhaustBones.Count; i++)
-                    {
-                        float s = scale * (0.90f + 0.20f * (float)_rng.NextDouble());
-                        Function.Call(Hash.USE_PARTICLE_FX_ASSET, "core");
-                        Function.Call<bool>(
-                            Hash.START_PARTICLE_FX_NON_LOOPED_ON_ENTITY_BONE,
-                            "veh_backfire", veh,
-                            0f, 0f, 0f,
-                            0f, 0f, 0f,
-                            _exhaustBones[i], s,
-                            false, false, false
-                        );
-                    }
-                }
-            }
-            catch { }
         }
 
         private void DrawHud(float speedMs, string gearStr, float rpm, bool isManual, bool isRedline, bool isLugging, bool isLaunchActive, bool isPowerband)
