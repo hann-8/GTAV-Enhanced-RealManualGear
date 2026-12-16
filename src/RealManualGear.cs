@@ -26,18 +26,20 @@ namespace RealManualGear
         private float _hudX = 1110f;
         private float _hudY = 585f;
 
-        // Physics tuning knobs (v2.2)
+        // Physics tuning knobs (v2.3)
         private float _throttleCurveExponent = 1.95f;     // Gamepad RT progressive curve
-        private float _cruiseEquilibriumStrength = 1.0f;  // Natural throttle-to-RPM cruise hold
+        private float _cruiseEquilibriumStrength = 1.0f;  // Natural throttle-to-RPM+speed equilibrium
         private float _cruiseRpmCurveExponent = 1.35f;    // Convex RT->targetRPM curve in low gears (3/4 RT ≈ 68% bar)
         private float _lowGearTorqueDamping = 0.72f;      // Calms 1st/2nd gear light/mid throttle sensitivity
         private float _lowRpmTorqueScale = 0.56f;         // Calm mid/low RPM baseline
         private float _highRpmPowerMultiplier = 1.35f;    // High-RPM powerband punch (downshift acceleration)
         private float _downshiftSurgeStrength = 1.0f;     // Brief kickdown surge upon downshifting into powerband
         private float _launchBoostStrength = 1.0f;        // Neutral -> 1st high-RPM Launch Control strength
-        private float _engineBrakingStrength = 1.0f;      // Softened over-rev engine braking scale
+        private float _engineBrakingStrength = 1.0f;      // Over-rev engine braking scale
+        private float _coastEngineBraking = 1.0f;         // Realistic nonlinear in-gear off/light-throttle pumping engine braking
+        private float _flywheelResponsiveness = 1.0f;     // Neutral flywheel lightness (1.0 = sporty ~0.5s up / ~1.5s down)
         private float _luggingStrength = 1.0f;            // High-gear low-speed lugging scale
-        private float _highDragCoastAssist = 1.0f;        // Tames excessive aero-drag coasting on modded cars (e.g. GT-R50 drag=11.4)
+        private float _highDragCoastAssist = 1.0f;        // Normalizes excessive mod aero-drag (e.g. GT-R50 drag=11.4)
         private bool _pulseRedlineMode = false;           // false = Soft steady limiter (default), true = Slow 4.5Hz pulse
 
         // Controls
@@ -68,9 +70,13 @@ namespace RealManualGear
         private float _carDragCoeff = 3.0f; // Normalized handling.meta fInitialDragCoeff (e.g. 1.0 low drag, 11.4 GT-R50)
         private float _virtualRpm = 0.22f;
 
-        // Rev-match blip & downshift surge state
+        // Shift transitions & driveline elasticity state
         private float _blipTimer = 0f;
         private float _blipTargetRpm = 0.65f;
+        private float _upshiftBlendTimer = 0f;
+        private float _upshiftBlendDuration = 0.17f;
+        private float _upshiftStartRpm = 0.60f;
+        private float _drivelineSlipOffset = 0f;
         private float _downshiftSurgeTimer = 0f;
         private float _downshiftSurgeIntensity = 0f;
         private int _upshiftLatchTicks = 0;
@@ -168,6 +174,10 @@ namespace RealManualGear
                         TryParseFloat(v, out _launchBoostStrength);
                     else if (k.Equals("EngineBrakingStrength", StringComparison.OrdinalIgnoreCase))
                         TryParseFloat(v, out _engineBrakingStrength);
+                    else if (k.Equals("CoastEngineBraking", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _coastEngineBraking);
+                    else if (k.Equals("FlywheelResponsiveness", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _flywheelResponsiveness);
                     else if (k.Equals("LuggingStrength", StringComparison.OrdinalIgnoreCase))
                         TryParseFloat(v, out _luggingStrength);
                     else if (k.Equals("HighDragCoastAssist", StringComparison.OrdinalIgnoreCase))
@@ -196,6 +206,8 @@ namespace RealManualGear
                 _downshiftSurgeStrength = Clamp(_downshiftSurgeStrength, 0.0f, 2.0f);
                 _launchBoostStrength = Clamp(_launchBoostStrength, 0.0f, 2.0f);
                 _engineBrakingStrength = Clamp(_engineBrakingStrength, 0.0f, 2.0f);
+                _coastEngineBraking = Clamp(_coastEngineBraking, 0.0f, 2.0f);
+                _flywheelResponsiveness = Clamp(_flywheelResponsiveness, 0.5f, 1.8f);
                 _luggingStrength = Clamp(_luggingStrength, 0.0f, 1.5f);
                 _highDragCoastAssist = Clamp(_highDragCoastAssist, 0.0f, 1.5f);
             }
@@ -227,6 +239,8 @@ namespace RealManualGear
         private void ResetDynamicTimers()
         {
             _blipTimer = 0f;
+            _upshiftBlendTimer = 0f;
+            _drivelineSlipOffset = 0f;
             _downshiftSurgeTimer = 0f;
             _downshiftSurgeIntensity = 0f;
             _upshiftLatchTicks = 0;
@@ -573,6 +587,18 @@ namespace RealManualGear
                     _upshiftLatchTicks = 4;
                     PlayShiftClick();
 
+                    // Smooth flywheel clutch-drop transition on forward upshifts (no instant cliff drop)
+                    if (prev >= 1 && forwardSpeed > 3.0f)
+                    {
+                        _upshiftStartRpm = _virtualRpm;
+                        _upshiftBlendDuration = 0.17f;
+                        _upshiftBlendTimer = _upshiftBlendDuration;
+                    }
+                    else
+                    {
+                        _upshiftBlendTimer = 0f;
+                    }
+
                     // Guard deliberate standstill upshift (e.g. 1 -> 2 at 0 km/h) against auto-reset
                     if (prev >= 1 && Math.Abs(forwardSpeed) < 1.5f)
                     {
@@ -609,6 +635,7 @@ namespace RealManualGear
                     _selectedGear--;
                     _lastShiftTimeMs = nowMs;
                     _upshiftLatchTicks = 0;
+                    _upshiftBlendTimer = 0f;
                     _launchBoostTimer = 0f;
                     PlayShiftClick();
 
@@ -676,7 +703,11 @@ namespace RealManualGear
 
             if (_selectedGear == 0)
             {
-                // NEUTRAL (N): Free standstill revving + remember RPM for Launch Control
+                // NEUTRAL (N): Realistic nonlinear flywheel dynamics!
+                // - Full throttle revs rapidly (~0.5s idle->redline, building momentum into mid/high RPM)
+                // - Lifting off drops ~2.5-3x slower (~1.5s redline->idle): crisp at high RPM (strong vacuum),
+                //   gradually tapering through mid RPM, and gently cushioned into idle by ECU idle valve.
+                // - Partial throttle balances naturally against internal pumping/friction drag.
                 Game.DisableControlThisFrame(Control.VehicleAccelerate);
                 float gas = Game.GetDisabledControlValueNormalized(Control.VehicleAccelerate);
 
@@ -689,21 +720,31 @@ namespace RealManualGear
                 veh.Clutch = 0.0f;
                 veh.EngineTorqueMultiplier = 0.0f;
 
-                if (gas > 0.04f)
+                float tGas = usingGamepad ? Clamp((gas - 0.04f) / 0.96f, 0f, 1f) : gas;
+                float r = Clamp(_virtualRpm, 0.20f, 0.96f);
+                float rNorm = Clamp((r - 0.20f) / 0.76f, 0f, 1f);
+
+                // Nonlinear engine free-rev torque: ramps up strongly into mid/high RPM, tapers slightly near redline
+                float revPowerShape = 0.72f + 0.56f * SmoothStep(0.05f, 0.55f, rNorm) - 0.22f * SmoothStep(0.84f, 1.0f, rNorm);
+                float intakeFlow = (tGas > 0.001f) ? (float)Math.Pow(tGas, 1.15f) : 0f;
+                float driveAccel = 1.88f * _flywheelResponsiveness * intakeFlow * revPowerShape;
+
+                // Nonlinear vacuum pumping + friction decel (strong at high RPM & closed throttle, soft-catch near idle)
+                float closedVacuum = 1.0f - SmoothStep(0.0f, 0.55f, tGas);
+                float dragBase = (0.14f + 0.52f * rNorm + 0.85f * rNorm * rNorm) * (0.35f + 0.65f * closedVacuum);
+                float idleCatch = (tGas < 0.04f && r < 0.28f) ? Lerp(0.32f, 1.0f, SmoothStep(0.20f, 0.28f, r)) : 1.0f;
+                float dragDecel = dragBase * idleCatch * (0.80f + 0.20f * _flywheelResponsiveness);
+
+                float nextRpm = r + (driveAccel - dragDecel) * dt;
+                if (nextRpm >= 0.945f)
                 {
-                    float shapedGas = usingGamepad ? (float)Math.Pow(Clamp((gas - 0.04f) / 0.96f, 0f, 1f), 1.35f) : gas;
-                    float revTarget = Clamp(0.24f + 0.73f * shapedGas, 0.24f, 0.96f);
-                    _virtualRpm = Lerp(_virtualRpm, revTarget, dt * (3.2f + 4.0f * shapedGas));
-                    if (_virtualRpm >= 0.935f && gas > 0.85f)
-                    {
-                        float redRpm = ComputeRedlineRpm(nowMs, 0.945f);
-                        _virtualRpm = Lerp(_virtualRpm, redRpm, dt * 10f);
-                        isRedline = true;
-                    }
+                    float redRpm = ComputeRedlineRpm(nowMs, 0.948f);
+                    _virtualRpm = Lerp(Math.Min(nextRpm, 0.955f), redRpm, dt * 14f);
+                    isRedline = true;
                 }
                 else
                 {
-                    _virtualRpm = Lerp(_virtualRpm, 0.20f, dt * 3.4f);
+                    _virtualRpm = Clamp(nextRpm, 0.20f, 0.955f);
                 }
 
                 if (_virtualRpm > _neutralRpmMemory || _neutralRpmDecayTimer <= 0.1f)
@@ -909,62 +950,89 @@ namespace RealManualGear
                     if (rawThrottle <= 0.15f)
                         isLugging = false;
 
-                    // Throttle-to-RPM Natural Cruise Equilibrium
-                    // - 1st/2nd gear: full-travel convex curve (0.21 + 0.74 * t^1.35) + crisp settling so low gears stay super tame.
-                    // - 3rd+ gear: gentler curve (0.24 + 0.78 * t^1.15), NO extra settleDrag braking, and never zero-cuts active throttle
-                    //   on high-drag cars (e.g. GT-R50 drag=11.4), so cruising & re-accelerating below 50% RPM stays alive!
+                    // =============================================================
+                    // Unified Speed-, Gear-, and RPM-Aware Throttle Demand (v2.3)
+                    // Real engine thermodynamics + aero drag:
+                    // - Higher road speed (v^2 aero load) & higher RPM (pumping choke) demand deeper throttle
+                    //   just to maintain speed. Lightly resting RT at high speed + high RPM NEVER keeps
+                    //   accelerating; instead torque drops smoothly to 0 and pumping drag slows the car!
+                    // =============================================================
+                    float topCarSpeed = GetGearTopSpeed(_maxGears, _maxGears, _flatMaxVel);
+                    float globalSpeedFrac = Clamp(Math.Max(0f, forwardSpeed) / Math.Max(30f, topCarSpeed), 0f, 1.15f);
+                    float gearLeverage = Clamp(GetGearRatio(_selectedGear, _maxGears) / 1.39f, 0.55f, 1.85f);
+
                     float cruiseFactor = 1.0f;
+                    float rpmMargin = 1.0f;
                     if (usingGamepad && _cruiseEquilibriumStrength > 0.01f && t > 0.005f && t < 0.96f && _launchBoostTimer <= 0f)
                     {
-                        if (_selectedGear <= 2)
-                        {
-                            float targetEqRpm = 0.21f + 0.74f * (float)Math.Pow(t, _cruiseRpmCurveExponent);
-                            float rpmMargin = targetEqRpm - mechRpm;
-                            if (rpmMargin < 0.12f)
-                            {
-                                float rawCruise = SmoothStep(-0.02f, 0.12f, rpmMargin);
-                                cruiseFactor = Lerp(1.0f, rawCruise, _cruiseEquilibriumStrength);
+                        float effCruiseExp = (_selectedGear <= 2)
+                            ? _cruiseRpmCurveExponent
+                            : Math.Max(1.12f, _cruiseRpmCurveExponent - 0.15f);
+                        float baseEqRpm = 0.21f + 0.75f * (float)Math.Pow(t, effCruiseExp);
 
-                                if (rpmMargin < -0.015f && veh.IsOnAllWheels && forwardSpeed > 2.5f && brake < 0.05f)
-                                {
-                                    float settleDrag = Clamp((-rpmMargin) * 3.8f * _cruiseEquilibriumStrength, 0f, 1.55f);
-                                    veh.Velocity = veh.Velocity - (veh.ForwardVector * (settleDrag * dt));
-                                }
-                            }
-                        }
-                        else
+                        // High-speed aero load penalty: light/medium throttle sustains less RPM at high road speed
+                        float partialFrac = 1.0f - SmoothStep(0.55f, 0.94f, t);
+                        float speedLoadShift = 0.15f * (globalSpeedFrac * globalSpeedFrac) * partialFrac;
+                        float targetEqRpm = Clamp(baseEqRpm - speedLoadShift, 0.20f, 0.98f);
+
+                        rpmMargin = targetEqRpm - mechRpm;
+                        if (rpmMargin < 0.12f)
                         {
-                            float highGearExp = Math.Max(1.05f, _cruiseRpmCurveExponent - 0.20f);
-                            float targetEqRpm = 0.24f + 0.78f * (float)Math.Pow(t, highGearExp);
-                            float rpmMargin = targetEqRpm - mechRpm;
-                            if (rpmMargin < 0.10f)
-                            {
-                                // Keep enough sustaining floor (scaled gently by car aero drag) so high-drag cars don't stall out
-                                float dragFloor = Clamp(0.18f + Math.Max(0f, _carDragCoeff - 4.0f) * 0.035f, 0.18f, 0.46f);
-                                float rawCruise = Lerp(dragFloor, 1.0f, SmoothStep(-0.04f, 0.10f, rpmMargin));
-                                cruiseFactor = Lerp(1.0f, rawCruise, _cruiseEquilibriumStrength * 0.85f);
-                            }
+                            // Smoothly tapers all the way to 0.0 above targetEqRpm across ALL gears
+                            // so light RT at high speed + high RPM can NEVER keep accelerating!
+                            float rawCruise = SmoothStep(-0.02f, 0.12f, rpmMargin);
+                            cruiseFactor = Lerp(1.0f, rawCruise, _cruiseEquilibriumStrength);
                         }
                     }
 
-                    // High-drag car compensation (e.g. GT-R50 drag=11.4, M4 drag=11.0, LC300 drag=13.25)
-                    // 1) Slightly lifts mid/low-RPM cruise torque so aero drag doesn't overpower light/medium RT below 50% RPM
-                    // 2) Softens excessive parachute-like off-throttle speed drop when NOT braking and NOT overspeeding
+                    // High-drag mod car baseline normalization (e.g. GT-R50 drag=11.4, M4 drag=11.0, LC300 drag=13.25)
+                    // Brings abnormally high modded aero drag back near normal sports-car baseline (~4.5) so
+                    // our realistic pumping engine-braking curve feels consistent across ALL cars!
                     float dragTorqueComp = 1.0f;
                     if (_carDragCoeff > 4.5f && _selectedGear >= 2 && speedRatio < 0.72f)
                     {
                         float excessDrag = Clamp((_carDragCoeff - 4.5f) / 8.0f, 0f, 1.0f);
                         dragTorqueComp = 1.0f + excessDrag * 0.28f;
                     }
-                    if (_highDragCoastAssist > 0.01f && _carDragCoeff > 5.0f && veh.IsOnAllWheels && brake < 0.05f && forwardSpeed > 10.0f && speedRatio < 0.92f)
+                    if (_highDragCoastAssist > 0.01f && _carDragCoeff > 5.0f && veh.IsOnAllWheels && brake < 0.05f && forwardSpeed > 10.0f && speedRatio < 0.94f)
                     {
-                        // Only counter excessive aero-drag above a normal sports car baseline (~4.5)
                         float excessDrag = Clamp(_carDragCoeff - 4.5f, 0f, 10.0f);
-                        // Gentle v^2 compensation capped so the car still decelerates naturally, just not like hitting brakes!
-                        float coastCounterAccel = Clamp(0.00018f * excessDrag * forwardSpeed * forwardSpeed * _highDragCoastAssist, 0f, 2.2f);
-                        // Fade out as player presses heavy throttle (only assists coasting & gentle cruise)
+                        float coastCounterAccel = Clamp(0.00017f * excessDrag * forwardSpeed * forwardSpeed * _highDragCoastAssist, 0f, 2.1f);
                         float coastBlend = Clamp(1.0f - SmoothStep(0.35f, 0.75f, t), 0.15f, 1.0f);
                         veh.Velocity = veh.Velocity + (veh.ForwardVector * (coastCounterAccel * coastBlend * dt));
+                    }
+
+                    // Realistic Nonlinear In-Gear Pumping Engine Braking (off-throttle OR light throttle at high RPM)
+                    // Scales with gear ratio * RPM^2 * intake vacuum closure:
+                    // - High gear + low RPM off-throttle -> ultra-gentle glide
+                    // - Low gear + high RPM off-throttle -> firm, nonlinear slowdown (fast initially, gentler as RPM drops)
+                    // - High speed + high RPM with light RT -> smoothly decelerates instead of creeping faster
+                    if (_coastEngineBraking > 0.01f && veh.IsOnAllWheels && brake < 0.05f && forwardSpeed > 3.0f && _launchBoostTimer <= 0f)
+                    {
+                        bool offThrottle = (t <= 0.02f);
+                        bool underDemanded = (usingGamepad && rpmMargin < -0.025f);
+                        if (offThrottle || underDemanded)
+                        {
+                            float rpmFrac = Clamp((mechRpm - 0.22f) / 0.73f, 0f, 1f);
+                            float nonLinearRpm = 0.18f * rpmFrac + 0.82f * (rpmFrac * rpmFrac);
+                            float closedVacuum = 1.0f - SmoothStep(0.0f, 0.48f, t);
+
+                            float pumpingDecel = 2.10f * gearLeverage * nonLinearRpm * closedVacuum * _coastEngineBraking;
+
+                            // In 1st/2nd gear when backing off RT, add slight crisp settle if above target equilibrium
+                            if (underDemanded && _selectedGear <= 2)
+                            {
+                                float lowGearSettle = Clamp((-rpmMargin) * 2.2f * _cruiseEquilibriumStrength, 0f, 1.1f);
+                                pumpingDecel = Math.Max(pumpingDecel, lowGearSettle);
+                            }
+
+                            pumpingDecel = Clamp(pumpingDecel, 0f, 3.6f);
+                            if (pumpingDecel > 0.02f)
+                            {
+                                float newFwd = Math.Max(2.5f, forwardSpeed - pumpingDecel * dt);
+                                veh.Velocity = veh.Velocity - (veh.ForwardVector * (forwardSpeed - newFwd));
+                            }
+                        }
                     }
 
                     // Downshift Surge (brief kickdown punch after downshifting into valid powerband)
@@ -1030,11 +1098,12 @@ namespace RealManualGear
                     }
 
                     // =============================================================
-                    // Smooth, Speed-Anchored RPM (no high-RPM low-speed snapping!)
+                    // Smooth, Speed-Anchored RPM + Shift Transitions + Driveline Elasticity
                     // =============================================================
                     if (_selectedGear < _maxGears && speedRatio >= 0.98f)
                     {
                         isRedline = true;
+                        _upshiftBlendTimer = 0f;
                         float redTarget = ComputeRedlineRpm(nowMs, (rawThrottle > 0.15f) ? 0.948f : 0.925f);
                         _virtualRpm = Lerp(_virtualRpm, redTarget, dt * 10f);
                         veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.96f);
@@ -1042,13 +1111,21 @@ namespace RealManualGear
                     else if (_blipTimer > 0f)
                     {
                         _blipTimer -= dt;
-                        _virtualRpm = Lerp(_virtualRpm, _blipTargetRpm, dt * 18f);
+                        _virtualRpm = Lerp(_virtualRpm, _blipTargetRpm, dt * 22f);
                         veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.95f);
                     }
                     else
                     {
-                        float loadTerm = (usingGamepad ? (float)Math.Pow(t, 1.35f) : rawThrottle) * 0.045f;
-                        float targetRpm = Clamp(mechRpm + loadTerm, 0.20f, 0.95f);
+                        // Organic driveline elasticity / micro tire slip: slight forward tension under hard torque,
+                        // subtle unload dip when snapping off throttle at mid/high RPM.
+                        float targetSlip = 0f;
+                        if (finalTorque > 0.08f && t > 0.08f)
+                            targetSlip = Clamp(finalTorque * t * 0.028f * gearLeverage, 0f, 0.048f);
+                        else if (t <= 0.04f && mechRpm > 0.38f)
+                            targetSlip = -0.014f;
+                        _drivelineSlipOffset = Lerp(_drivelineSlipOffset, targetSlip, dt * 11f);
+
+                        float targetRpm = Clamp(mechRpm + _drivelineSlipOffset, 0.20f, 0.95f);
 
                         // Launch Control clutch-bite RPM transition (smoothly settles from revved N RPM into 1st gear pull)
                         if (isLaunchActive)
@@ -1066,19 +1143,29 @@ namespace RealManualGear
                         if (targetRpm >= 0.92f)
                             isRedline = true;
 
-                        // Snappy RPM tracking (especially on deceleration) so RPM bar stays tightly synced with vehicle speed!
-                        float rpmFollowRate = (targetRpm < _virtualRpm) ? 22f : 15f;
-                        _virtualRpm = Lerp(_virtualRpm, targetRpm, dt * rpmFollowRate);
-
-                        // When bridged in a lower native gear (e.g. < 80 km/h in 3rd), ALWAYS enforce _selectedGear's true RPM
-                        // so sound & gauge reflect 3rd gear smoothly with zero native jump.
-                        if (isBridgedGear || isLaunchActive || isLugging || actualGear != _selectedGear || nativeRpm > targetRpm + 0.04f)
+                        if (_upshiftBlendTimer > 0f)
                         {
+                            // Realistic 0.17s ease-out flywheel RPM drop on upshift (DCT/fast-MT feel)
+                            _upshiftBlendTimer -= dt;
+                            float u = 1.0f - Clamp(_upshiftBlendTimer / _upshiftBlendDuration, 0f, 1f);
+                            float easeOut = 1.0f - (1.0f - u) * (1.0f - u);
+                            _virtualRpm = Lerp(_upshiftStartRpm, targetRpm, easeOut);
                             veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 0.955f);
                         }
                         else
                         {
-                            veh.CurrentRPM = Clamp(Lerp(nativeRpm, _virtualRpm, 0.80f), 0.20f, 0.955f);
+                            // Tight mechanical tracking (especially on decel) so gauge & sound stay synced with speed
+                            float rpmFollowRate = (targetRpm < _virtualRpm) ? 22f : 15f;
+                            _virtualRpm = Lerp(_virtualRpm, targetRpm, dt * rpmFollowRate);
+
+                            if (isBridgedGear || isLaunchActive || isLugging || actualGear != _selectedGear || nativeRpm > targetRpm + 0.04f)
+                            {
+                                veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 0.955f);
+                            }
+                            else
+                            {
+                                veh.CurrentRPM = Clamp(Lerp(nativeRpm, _virtualRpm, 0.82f), 0.20f, 0.955f);
+                            }
                         }
                     }
                 }

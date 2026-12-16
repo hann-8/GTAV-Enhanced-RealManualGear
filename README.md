@@ -8,7 +8,7 @@ A custom **ScriptHookVDotNet Enhanced (SHVDN3)** manual transmission script engi
 
 ```text
 ├── src/
-│   └── RealManualGear.cs         # Core SHVDN3 C# manual transmission & HUD engine (v2.2)
+│   └── RealManualGear.cs         # Core SHVDN3 C# manual transmission & HUD engine (v2.3)
 ├── config/
 │   ├── RealManualGear.ini        # Hot-reloadable physics, controls, and HUD tuning
 │   └── ScriptHookVDotNet.ini     # SHVDN Enhanced reload & console hotkeys
@@ -20,7 +20,12 @@ A custom **ScriptHookVDotNet Enhanced (SHVDN3)** manual transmission script engi
     └── SESSION_PROVENANCE.md     # Version history & design notes
 ```
 
-## Core Features (v2.2)
+## Core Features (v2.3)
+
+- **Realistic Flywheel & In-Gear RPM Dynamics**:
+  - **Neutral flywheel physics**: Nonlinear free-revving (~0.5s full-throttle rev-up building momentum into mid/high RPM; ~1.5s asymmetric coast-down — crisp vacuum drop at high RPM tapering into soft ECU idle catch).
+  - **Speed-, gear-, and RPM-aware throttle demand**: Accounts for $v^2$ aero load and intake pumping choke across all gears, so light throttle at high speed + high RPM naturally decelerates instead of creeping faster.
+  - **Nonlinear pumping engine braking**: Unified `gearRatio * RPM^2 * intakeVacuum` off-throttle deceleration + smooth 0.17s ease-out upshift RPM drop and driveline elasticity.
 
 - **Virtual Gear-Ratio Bridge (Zero Clutch-Cutout Power Loss)**: Prevents GTA V's native `CTransmission` from repeatedly disengaging the clutch when speed drops below a gear's built-in downshift point (e.g., `< 80 km/h` in 3rd gear on high-speed cars). Uses exact `selectedRatio / actualRatio` torque bridging with clean upshift hysteresis so every gear retains smooth, continuous power across its entire RPM range.
 - **Per-Car Aero Drag Adaptation**: Reads each vehicle's real `InitialDragCoefficient` at entry to compensate excessive aero-drag coasting on modded cars (e.g. GT-R50 `drag=11.4` vs M3 G80 `drag=0.985`) without touching braking or over-rev engine braking.

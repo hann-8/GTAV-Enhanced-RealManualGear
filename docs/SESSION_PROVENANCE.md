@@ -25,3 +25,9 @@
 - Solved GTA V's native C++ `CTransmission` downshift clutch-cutout bug (power dying below ~80 km/h in 3rd gear) via ratio-corrected virtual gear bridging + upshift hysteresis.
 - Added per-car `InitialDragCoefficient` reading & adaptive high-drag coasting/cruise compensation (e.g., GT-R50 `drag=11.43` vs M3 G80 `drag=0.985`).
 - Increased deceleration RPM tracking responsiveness for tight speed/tachometer sync.
+
+### v2.3 (Realistic RPM Dynamics, Flywheel Physics & Speed/RPM-Aware Throttle)
+- Replaced Neutral `Lerp` with a nonlinear crankshaft flywheel model (~0.5s progressive rev-up accelerating into powerband, ~1.5s asymmetric coast-down: crisp vacuum drop at high RPM tapering into soft ECU idle catch).
+- Added speed- and RPM-aware throttle demand (`v^2` aero load shift + zero-cut above equilibrium across all gears) so lightly touching RT at high speed + high RPM naturally decelerates instead of continuing to climb.
+- Added unified nonlinear in-gear pumping engine braking (`gearRatio * RPM^2 * intakeVacuum`) across all cars for natural off-throttle deceleration.
+- Added smooth 0.17s ease-out flywheel RPM drop on upshifts and subtle driveline elasticity / unload dip.
