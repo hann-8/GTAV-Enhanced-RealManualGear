@@ -16,14 +16,14 @@ if (-not (Test-Path $shvdn3)) {
     throw "ScriptHookVDotNet3.dll not found at $shvdn3"
 }
 
-$src = Join-Path $PSScriptRoot "RealManualGear.cs"
+$src = Join-Path $PSScriptRoot "src\RealManualGear.cs"
 $scriptsDir = Join-Path $GameDir "scripts"
 if (-not (Test-Path $scriptsDir)) {
     New-Item -ItemType Directory -Path $scriptsDir -Force | Out-Null
 }
 $outDll = Join-Path $scriptsDir "RealManualGear.dll"
 
-Write-Host "Compiling RealManualGear.cs -> $outDll"
+Write-Host "Compiling src\RealManualGear.cs -> $outDll"
 & $csc /target:library /optimize+ /nologo /codepage:65001 `
     "/out:$outDll" `
     "/reference:$shvdn3" `
@@ -37,7 +37,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if ($DeployConfig) {
-    $srcIni = Join-Path $PSScriptRoot "RealManualGear.ini"
+    $srcIni = Join-Path $PSScriptRoot "config\RealManualGear.ini"
     $dstIni = Join-Path $scriptsDir "RealManualGear.ini"
     Copy-Item -Path $srcIni -Destination $dstIni -Force
     Write-Host "Deployed config -> $dstIni"
@@ -55,4 +55,4 @@ if ($DeployAssets -or $DeployConfig) {
     }
 }
 
-Write-Host "Build & deploy succeeded. Press Insert in-game to hot-reload SHVDN3 scripts."
+Write-Host "Build & deploy succeeded. Reload in-game via SHVDN reload key or F4 -> Reload()."
