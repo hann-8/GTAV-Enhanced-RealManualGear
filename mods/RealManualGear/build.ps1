@@ -1,6 +1,7 @@
 param(
     [string]$GameDir = "D:\GATVEnhanced\GTAVEnhanced",
-    [switch]$DeployConfig
+    [switch]$DeployConfig,
+    [switch]$DeployAssets
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,6 +41,18 @@ if ($DeployConfig) {
     $dstIni = Join-Path $scriptsDir "RealManualGear.ini"
     Copy-Item -Path $srcIni -Destination $dstIni -Force
     Write-Host "Deployed config -> $dstIni"
+}
+
+if ($DeployAssets -or $DeployConfig) {
+    $wavSrc = Join-Path $PSScriptRoot "assets\GearShift.wav"
+    if (Test-Path $wavSrc) {
+        $assetDstDir = Join-Path $scriptsDir "ManualGear"
+        if (-not (Test-Path $assetDstDir)) {
+            New-Item -ItemType Directory -Path $assetDstDir -Force | Out-Null
+        }
+        Copy-Item -Path $wavSrc -Destination (Join-Path $assetDstDir "GearShift.wav") -Force
+        Write-Host "Deployed asset -> $(Join-Path $assetDstDir 'GearShift.wav')"
+    }
 }
 
 Write-Host "Build & deploy succeeded. Press Insert in-game to hot-reload SHVDN3 scripts."
