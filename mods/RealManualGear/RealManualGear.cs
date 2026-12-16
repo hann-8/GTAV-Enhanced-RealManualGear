@@ -26,9 +26,11 @@ namespace RealManualGear
         private float _hudX = 1110f;
         private float _hudY = 585f;
 
-        // Physics tuning knobs (v2)
-        private float _throttleCurveExponent = 1.85f;     // Gamepad RT progressive curve
+        // Physics tuning knobs (v2.1)
+        private float _throttleCurveExponent = 1.95f;     // Gamepad RT progressive curve
         private float _cruiseEquilibriumStrength = 1.0f;  // Natural throttle-to-RPM cruise hold
+        private float _cruiseRpmCurveExponent = 1.35f;    // Convex RT->targetRPM curve (3/4 RT ≈ 68% bar, floor = redline)
+        private float _lowGearTorqueDamping = 0.72f;      // Calms 1st/2nd gear light/mid throttle sensitivity
         private float _lowRpmTorqueScale = 0.56f;         // Calm mid/low RPM baseline
         private float _highRpmPowerMultiplier = 1.35f;    // High-RPM powerband punch (downshift acceleration)
         private float _downshiftSurgeStrength = 1.0f;     // Brief kickdown surge upon downshifting into powerband
@@ -150,6 +152,10 @@ namespace RealManualGear
                         TryParseFloat(v, out _throttleCurveExponent);
                     else if (k.Equals("CruiseEquilibriumStrength", StringComparison.OrdinalIgnoreCase))
                         TryParseFloat(v, out _cruiseEquilibriumStrength);
+                    else if (k.Equals("CruiseRpmCurveExponent", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _cruiseRpmCurveExponent);
+                    else if (k.Equals("LowGearTorqueDamping", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _lowGearTorqueDamping);
                     else if (k.Equals("LowRpmTorqueScale", StringComparison.OrdinalIgnoreCase))
                         TryParseFloat(v, out _lowRpmTorqueScale);
                     else if (k.Equals("HighRpmPowerMultiplier", StringComparison.OrdinalIgnoreCase))
@@ -177,8 +183,10 @@ namespace RealManualGear
                 }
 
                 // Sanity clamp user-tunable physics knobs
-                _throttleCurveExponent = Clamp(_throttleCurveExponent, 1.0f, 3.0f);
+                _throttleCurveExponent = Clamp(_throttleCurveExponent, 1.0f, 3.2f);
                 _cruiseEquilibriumStrength = Clamp(_cruiseEquilibriumStrength, 0.0f, 1.5f);
+                _cruiseRpmCurveExponent = Clamp(_cruiseRpmCurveExponent, 0.85f, 2.2f);
+                _lowGearTorqueDamping = Clamp(_lowGearTorqueDamping, 0.40f, 1.0f);
                 _lowRpmTorqueScale = Clamp(_lowRpmTorqueScale, 0.30f, 1.0f);
                 _highRpmPowerMultiplier = Clamp(_highRpmPowerMultiplier, 1.0f, 2.0f);
                 _downshiftSurgeStrength = Clamp(_downshiftSurgeStrength, 0.0f, 2.0f);
@@ -346,15 +354,15 @@ namespace RealManualGear
                 float midCap = Lerp(_lowRpmTorqueScale, 0.80f, 0.70f);
                 mult = Lerp(_lowRpmTorqueScale, midCap, frac);
 
-                // Dedicated smooth launch floor for 1st/2nd gear so daily starts stay crisp
+                // Dedicated smooth launch floor for 1st/2nd gear (kept calm so light RT doesn't immediately skyrocket RPM)
                 if (gear == 1)
                 {
-                    float g1Floor = Lerp(0.68f, 0.90f, Clamp(speedRatio / 0.55f, 0f, 1f));
+                    float g1Floor = Lerp(0.50f, 0.72f, Clamp(speedRatio / 0.55f, 0f, 1f));
                     mult = Math.Max(mult, g1Floor);
                 }
                 else if (gear == 2 && speedRatio < 0.38f)
                 {
-                    mult = Math.Max(mult, 0.62f);
+                    mult = Math.Max(mult, 0.54f);
                 }
             }
             else if (speedRatio <= 0.92f)
@@ -764,13 +772,30 @@ namespace RealManualGear
                 float speedRatio = Math.Max(0f, forwardSpeed) / gearTop;
                 float mechRpm = 0.20f + 0.75f * Clamp(speedRatio, 0f, 1.0f);
 
-                // Gamepad deadzone + progressive throttle multiplier (total wheel force ~ t^exponent)
+                // Gamepad deadzone + progressive throttle multiplier (extra progressive in 1st/2nd gear so low gears aren't twitchy!)
                 float t = rawThrottle;
                 float pedalFactor = 1.0f;
-                if (usingGamepad && _throttleCurveExponent > 1.01f && rawThrottle > 0.001f)
+                float lowGearDamp = 1.0f;
+                if (usingGamepad && rawThrottle > 0.001f)
                 {
                     t = Clamp((rawThrottle - 0.04f) / 0.96f, 0f, 1f);
-                    pedalFactor = (t <= 0.001f) ? 0.0f : (float)Math.Pow(t, _throttleCurveExponent - 1.0f);
+                    float gearExpBoost = (_selectedGear == 1) ? 0.40f : ((_selectedGear == 2) ? 0.20f : 0.0f);
+                    float effExp = Clamp(_throttleCurveExponent + gearExpBoost, 1.0f, 3.4f);
+                    if (effExp > 1.01f)
+                    {
+                        pedalFactor = (t <= 0.001f) ? 0.0f : (float)Math.Pow(t, effExp - 1.0f);
+                    }
+
+                    // Calm light/mid RT torque in 1st & 2nd gear; automatically releases to 1.0x when pressing deep (>85% RT)
+                    if (_selectedGear == 1)
+                    {
+                        lowGearDamp = Lerp(_lowGearTorqueDamping, 1.0f, SmoothStep(0.55f, 0.88f, t));
+                    }
+                    else if (_selectedGear == 2)
+                    {
+                        float g2Min = Lerp(_lowGearTorqueDamping, 1.0f, 0.45f);
+                        lowGearDamp = Lerp(g2Min, 1.0f, SmoothStep(0.55f, 0.85f, t));
+                    }
                 }
 
                 // Case A: GENUINE OVERSPEED (> 108% gearTop in non-top gear) -> Softened over-rev + smooth limiter
@@ -810,21 +835,24 @@ namespace RealManualGear
                     if (rawThrottle <= 0.15f)
                         isLugging = false;
 
-                    // Throttle-to-RPM Natural Cruise Equilibrium (lets light RT hold steady RPM/speed!)
+                    // Throttle-to-RPM Natural Cruise Equilibrium across full RT travel (0%..96%)
+                    // Convex curve (0.21 + 0.74 * t^1.35): 25% RT ≈ 16% bar, 50% RT ≈ 40% bar, 75% RT ≈ 68% bar, 96%+ RT = full redline!
                     float cruiseFactor = 1.0f;
-                    if (usingGamepad && _cruiseEquilibriumStrength > 0.01f && t > 0.01f && t < 0.84f && _launchBoostTimer <= 0f)
+                    if (usingGamepad && _cruiseEquilibriumStrength > 0.01f && t > 0.005f && t < 0.96f && _launchBoostTimer <= 0f)
                     {
-                        float targetEqRpm = 0.28f + 0.82f * (float)Math.Pow(t, 0.88f);
+                        float targetEqRpm = 0.21f + 0.74f * (float)Math.Pow(t, _cruiseRpmCurveExponent);
                         float rpmMargin = targetEqRpm - mechRpm;
-                        if (rpmMargin < 0.10f)
+                        if (rpmMargin < 0.12f)
                         {
-                            float rawCruise = SmoothStep(-0.04f, 0.10f, rpmMargin);
-                            cruiseFactor = Lerp(1.0f, Math.Max(0.04f, rawCruise), _cruiseEquilibriumStrength);
+                            // Smoothly reaches 0.0 at rpmMargin <= -0.02 so high-ratio 1st/2nd gear cannot creep past target RPM!
+                            float rawCruise = SmoothStep(-0.02f, 0.12f, rpmMargin);
+                            cruiseFactor = Lerp(1.0f, rawCruise, _cruiseEquilibriumStrength);
 
-                            // If coasting slightly above light-RT target, add subtle natural aero/pumping drag to settle cleanly
-                            if (rpmMargin < -0.02f && veh.IsOnAllWheels && forwardSpeed > 3.0f && brake < 0.05f)
+                            // Subtle natural aero/pumping drag when above current RT equilibrium so speed/RPM settles crisply
+                            if (rpmMargin < -0.015f && veh.IsOnAllWheels && forwardSpeed > 2.5f && brake < 0.05f)
                             {
-                                float settleDrag = Clamp((-rpmMargin) * 2.4f * _cruiseEquilibriumStrength, 0f, 1.15f);
+                                float gearDragScale = (_selectedGear <= 2) ? 1.35f : 1.0f;
+                                float settleDrag = Clamp((-rpmMargin) * 3.2f * gearDragScale * _cruiseEquilibriumStrength, 0f, 1.65f);
                                 veh.Velocity = veh.Velocity - (veh.ForwardVector * (settleDrag * dt));
                             }
                         }
@@ -875,7 +903,9 @@ namespace RealManualGear
                     }
 
                     // Combine all torque layers cleanly
-                    float finalTorque = powerbandMult * pedalFactor * cruiseFactor * surgeBonus * launchMult;
+                    // Bypass lowGearDamp during active downshift surge so 3->2 overtaking hits full power immediately
+                    float activeLowGearDamp = (_downshiftSurgeTimer > 0f) ? 1.0f : lowGearDamp;
+                    float finalTorque = powerbandMult * pedalFactor * activeLowGearDamp * cruiseFactor * surgeBonus * launchMult;
                     if (isLaunchActive)
                     {
                         // During Launch Control, bypass gentle low-RPM cruise floor so N->1 launch truly rockets off the line!
@@ -929,15 +959,15 @@ namespace RealManualGear
 
                         _virtualRpm = Lerp(_virtualRpm, targetRpm, dt * 11f);
 
-                        // Prevent native wheelspin / inertia spikes from screaming at low speed,
+                        // Prevent native wheelspin / inertia spikes from jumping RPM up on light throttle in low gears,
                         // while letting engine audio breathe naturally near mechanical RPM.
-                        if (isLaunchActive || isLugging || actualGear != _selectedGear || nativeRpm > targetRpm + 0.07f)
+                        if (isLaunchActive || isLugging || actualGear != _selectedGear || nativeRpm > targetRpm + 0.04f)
                         {
                             veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 0.955f);
                         }
                         else
                         {
-                            veh.CurrentRPM = Clamp(Lerp(nativeRpm, _virtualRpm, 0.60f), 0.20f, 0.955f);
+                            veh.CurrentRPM = Clamp(Lerp(nativeRpm, _virtualRpm, 0.78f), 0.20f, 0.955f);
                         }
                     }
                 }
