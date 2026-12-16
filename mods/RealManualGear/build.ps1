@@ -23,7 +23,7 @@ if (-not (Test-Path $scriptsDir)) {
 $outDll = Join-Path $scriptsDir "RealManualGear.dll"
 
 Write-Host "Compiling RealManualGear.cs -> $outDll"
-& $csc /target:library /optimize+ /nologo `
+& $csc /target:library /optimize+ /nologo /codepage:65001 `
     "/out:$outDll" `
     "/reference:$shvdn3" `
     /reference:System.dll `

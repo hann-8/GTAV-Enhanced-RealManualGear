@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Media;
 using System.Windows.Forms;
@@ -14,15 +15,27 @@ namespace RealManualGear
 {
     public class Main : Script
     {
-        // Settings
-        private bool _enabled = true;
+        // =====================================================================
+        // Settings (loaded from scripts\RealManualGear.ini, Insert to reload)
+        // =====================================================================
+        private bool _enabled = false;
         private bool _useMph = false;
         private bool _showHud = true;
         private bool _playShiftSound = true;
+        private bool _autoDownshiftToFirstOnStop = true;
         private float _hudX = 1110f;
         private float _hudY = 585f;
-        private float _engineBrakingStrength = 1.0f;
-        private float _luggingStrength = 0.85f;
+
+        // Physics tuning knobs (v2)
+        private float _throttleCurveExponent = 1.85f;     // Gamepad RT progressive curve
+        private float _cruiseEquilibriumStrength = 1.0f;  // Natural throttle-to-RPM cruise hold
+        private float _lowRpmTorqueScale = 0.56f;         // Calm mid/low RPM baseline
+        private float _highRpmPowerMultiplier = 1.35f;    // High-RPM powerband punch (downshift acceleration)
+        private float _downshiftSurgeStrength = 1.0f;     // Brief kickdown surge upon downshifting into powerband
+        private float _launchBoostStrength = 1.0f;        // Neutral -> 1st high-RPM Launch Control strength
+        private float _engineBrakingStrength = 1.0f;      // Softened over-rev engine braking scale
+        private float _luggingStrength = 1.0f;            // High-gear low-speed lugging scale
+        private bool _pulseRedlineMode = false;           // false = Soft steady limiter (default), true = Slow 4.5Hz pulse
 
         // Controls
         private Keys _shiftUpKey = Keys.ShiftKey;
@@ -41,16 +54,38 @@ namespace RealManualGear
             new float[] { 0f, 3.33f, 1.95f, 1.39f, 1.09f, 0.95f, 0.85f, 0.78f, 0.72f },         // 8-speed
         };
 
+        // =====================================================================
         // Runtime state
+        // =====================================================================
         private Vehicle _lastVeh = null;
         private int _origHighGear = 6;
         private int _selectedGear = 1;      // -1 = R, 0 = N, 1..N = Forward gears
         private int _maxGears = 6;
-        private float _flatMaxVel = 45f;    // m/s (real GTA fInitialDriveMaxFlatVel)
+        private float _flatMaxVel = 45f;    // m/s
         private float _virtualRpm = 0.22f;
+
+        // Rev-match blip & downshift surge state
         private float _blipTimer = 0f;
         private float _blipTargetRpm = 0.65f;
+        private float _downshiftSurgeTimer = 0f;
+        private float _downshiftSurgeIntensity = 0f;
         private int _upshiftLatchTicks = 0;
+
+        // Launch Control (Neutral -> 1st high-RPM clutch-dump launch)
+        private float _neutralRpmMemory = 0.20f;
+        private float _neutralRpmDecayTimer = 0f;
+        private float _launchBoostTimer = 0f;
+        private float _launchBoostDuration = 1.35f;
+        private float _launchBoostIntensity = 0f;
+        private float _launchStartRpm = 0.65f;
+
+        // Auto-downshift to 1st on stop
+        private bool _hasMovedSinceLastStop = false;
+        private float _stoppedTimer = 0f;
+        private float _prevForwardSpeed = 0f;
+        private int _lastManualStopUpshiftMs = -10000;
+
+        // Input debounce
         private int _lastShiftTimeMs = 0;
         private bool _wasShiftUpKeyDown = false;
         private bool _wasShiftDownKeyDown = false;
@@ -71,6 +106,11 @@ namespace RealManualGear
 
             Tick += OnTick;
             Aborted += OnAborted;
+        }
+
+        private static bool TryParseFloat(string v, out float result)
+        {
+            return float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out result);
         }
 
         private void LoadConfig()
@@ -100,14 +140,30 @@ namespace RealManualGear
                         bool.TryParse(v, out _showHud);
                     else if (k.Equals("PlayShiftSound", StringComparison.OrdinalIgnoreCase))
                         bool.TryParse(v, out _playShiftSound);
+                    else if (k.Equals("AutoDownshiftToFirstOnStop", StringComparison.OrdinalIgnoreCase))
+                        bool.TryParse(v, out _autoDownshiftToFirstOnStop);
                     else if (k.Equals("HudX", StringComparison.OrdinalIgnoreCase))
-                        float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _hudX);
+                        TryParseFloat(v, out _hudX);
                     else if (k.Equals("HudY", StringComparison.OrdinalIgnoreCase))
-                        float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _hudY);
+                        TryParseFloat(v, out _hudY);
+                    else if (k.Equals("ThrottleCurveExponent", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _throttleCurveExponent);
+                    else if (k.Equals("CruiseEquilibriumStrength", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _cruiseEquilibriumStrength);
+                    else if (k.Equals("LowRpmTorqueScale", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _lowRpmTorqueScale);
+                    else if (k.Equals("HighRpmPowerMultiplier", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _highRpmPowerMultiplier);
+                    else if (k.Equals("DownshiftSurgeStrength", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _downshiftSurgeStrength);
+                    else if (k.Equals("LaunchBoostStrength", StringComparison.OrdinalIgnoreCase))
+                        TryParseFloat(v, out _launchBoostStrength);
                     else if (k.Equals("EngineBrakingStrength", StringComparison.OrdinalIgnoreCase))
-                        float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _engineBrakingStrength);
+                        TryParseFloat(v, out _engineBrakingStrength);
                     else if (k.Equals("LuggingStrength", StringComparison.OrdinalIgnoreCase))
-                        float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _luggingStrength);
+                        TryParseFloat(v, out _luggingStrength);
+                    else if (k.Equals("RedlineMode", StringComparison.OrdinalIgnoreCase))
+                        _pulseRedlineMode = v.Equals("Pulse", StringComparison.OrdinalIgnoreCase);
                     else if (k.Equals("ShiftUpKey", StringComparison.OrdinalIgnoreCase))
                         Enum.TryParse(v, true, out _shiftUpKey);
                     else if (k.Equals("ShiftDownKey", StringComparison.OrdinalIgnoreCase))
@@ -119,6 +175,16 @@ namespace RealManualGear
                     else if (k.Equals("ShiftDownButton", StringComparison.OrdinalIgnoreCase))
                         int.TryParse(v, out _shiftDownButton);
                 }
+
+                // Sanity clamp user-tunable physics knobs
+                _throttleCurveExponent = Clamp(_throttleCurveExponent, 1.0f, 3.0f);
+                _cruiseEquilibriumStrength = Clamp(_cruiseEquilibriumStrength, 0.0f, 1.5f);
+                _lowRpmTorqueScale = Clamp(_lowRpmTorqueScale, 0.30f, 1.0f);
+                _highRpmPowerMultiplier = Clamp(_highRpmPowerMultiplier, 1.0f, 2.0f);
+                _downshiftSurgeStrength = Clamp(_downshiftSurgeStrength, 0.0f, 2.0f);
+                _launchBoostStrength = Clamp(_launchBoostStrength, 0.0f, 2.0f);
+                _engineBrakingStrength = Clamp(_engineBrakingStrength, 0.0f, 2.0f);
+                _luggingStrength = Clamp(_luggingStrength, 0.0f, 1.5f);
             }
             catch { }
         }
@@ -143,6 +209,20 @@ namespace RealManualGear
         {
             if (!_playShiftSound || _shiftSound == null) return;
             try { _shiftSound.Play(); } catch { }
+        }
+
+        private void ResetDynamicTimers()
+        {
+            _blipTimer = 0f;
+            _downshiftSurgeTimer = 0f;
+            _downshiftSurgeIntensity = 0f;
+            _upshiftLatchTicks = 0;
+            _neutralRpmMemory = 0.20f;
+            _neutralRpmDecayTimer = 0f;
+            _launchBoostTimer = 0f;
+            _launchBoostIntensity = 0f;
+            _stoppedTimer = 0f;
+            _hasMovedSinceLastStop = false;
         }
 
         private void RestoreVehicle(Vehicle veh)
@@ -179,21 +259,23 @@ namespace RealManualGear
             return table[g];
         }
 
-        // Exact GTA V physical gear top speed (m/s)
+        // Calibrated GTA V gear top speed (m/s).
+        // Applies the ~1.12x real CTransmission headroom to gears 1..(N-1) so low/mid gears
+        // are not artificially choked 15~20% before their true physical redline.
         private float GetGearTopSpeed(int gear, int maxGears, float flatMaxVel)
         {
-            if (gear <= 0) return 14f;
-            if (gear >= maxGears) return (flatMaxVel / GetGearRatio(maxGears, maxGears)) * 1.20f;
-            return flatMaxVel / GetGearRatio(gear, maxGears);
+            if (gear <= 0) return 15f;
+            if (gear >= maxGears) return (flatMaxVel / GetGearRatio(maxGears, maxGears)) * 1.22f;
+            return (flatMaxVel / GetGearRatio(gear, maxGears)) * 1.12f;
         }
 
         private int GuessGearForSpeed(float forwardSpeed, int maxGears, float flatMaxVel)
         {
             if (forwardSpeed < -0.8f) return -1;
-            if (forwardSpeed < 2.0f) return 1;
+            if (forwardSpeed < 2.2f) return 1;
             for (int g = 1; g <= maxGears; g++)
             {
-                if (forwardSpeed <= GetGearTopSpeed(g, maxGears, flatMaxVel) * 0.85f)
+                if (forwardSpeed <= GetGearTopSpeed(g, maxGears, flatMaxVel) * 0.82f)
                     return g;
             }
             return maxGears;
@@ -219,6 +301,96 @@ namespace RealManualGear
             return a + (b - a) * t;
         }
 
+        private static float SmoothStep(float edge0, float edge1, float x)
+        {
+            if (Math.Abs(edge1 - edge0) < 0.0001f) return x >= edge1 ? 1f : 0f;
+            float t = Clamp((x - edge0) / (edge1 - edge0), 0f, 1f);
+            return t * t * (3f - 2f * t);
+        }
+
+        // Smooth redline RPM helper: completely eliminates harsh 11~14 Hz square-wave buzzing.
+        private float ComputeRedlineRpm(int nowMs, float baseCeiling)
+        {
+            if (_pulseRedlineMode)
+            {
+                // Warm, slow ~4.5 Hz rhythmic pulse (never pins harsh 1.00 screech)
+                float wave = 0.5f + 0.5f * (float)Math.Sin(nowMs * 0.028);
+                return Lerp(baseCeiling - 0.048f, baseCeiling + 0.006f, wave);
+            }
+            // Soft steady limiter: calm, clean, ear-friendly high-RPM hold
+            return baseCeiling;
+        }
+
+        // Powerband torque multiplier: calm in mid/low RPM for easy cruise & wide contrast,
+        // strong surge in 62%~90% high-RPM sweet spot for thrilling downshift overtaking.
+        private float ComputePowerbandMultiplier(int gear, float speedRatio, out bool isLugging, out bool isPowerband)
+        {
+            isLugging = false;
+            isPowerband = false;
+
+            // 1. Heavy lugging (tall gear at very low speed)
+            if (gear >= 3 && speedRatio < 0.28f)
+            {
+                isLugging = true;
+                float lowFrac = Clamp(speedRatio / 0.28f, 0f, 1f);
+                float baseMin = Clamp(0.42f - (gear - 3) * 0.08f, 0.18f, 0.42f);
+                float effectiveMin = Lerp(1.0f, baseMin, _luggingStrength);
+                return Lerp(effectiveMin, _lowRpmTorqueScale, lowFrac);
+            }
+
+            // 2. Normal low/mid cruising -> high-RPM powerband ramp
+            float mult;
+            if (speedRatio < 0.55f)
+            {
+                float frac = SmoothStep(0.24f, 0.55f, speedRatio);
+                float midCap = Lerp(_lowRpmTorqueScale, 0.80f, 0.70f);
+                mult = Lerp(_lowRpmTorqueScale, midCap, frac);
+
+                // Dedicated smooth launch floor for 1st/2nd gear so daily starts stay crisp
+                if (gear == 1)
+                {
+                    float g1Floor = Lerp(0.68f, 0.90f, Clamp(speedRatio / 0.55f, 0f, 1f));
+                    mult = Math.Max(mult, g1Floor);
+                }
+                else if (gear == 2 && speedRatio < 0.38f)
+                {
+                    mult = Math.Max(mult, 0.62f);
+                }
+            }
+            else if (speedRatio <= 0.92f)
+            {
+                // High-RPM Powerband Sweet Spot (62%~90% RPM): big acceleration reward for downshifting!
+                float midCap = Lerp(_lowRpmTorqueScale, 0.80f, 0.70f);
+                float rise = SmoothStep(0.55f, 0.74f, speedRatio);
+                mult = Lerp(midCap, _highRpmPowerMultiplier, rise);
+                if (speedRatio >= 0.60f)
+                    isPowerband = true;
+            }
+            else if (gear < _maxGears)
+            {
+                // Pre-redline taper (0.92 -> 1.00) & soft over-rev cushion (1.00 -> 1.08)
+                if (speedRatio <= 1.00f)
+                {
+                    float t = SmoothStep(0.92f, 1.00f, speedRatio);
+                    mult = Lerp(_highRpmPowerMultiplier, 0.52f, t);
+                    isPowerband = (speedRatio <= 0.95f);
+                }
+                else
+                {
+                    float t = SmoothStep(1.00f, 1.08f, speedRatio);
+                    mult = Lerp(0.52f, 0.0f, t);
+                }
+            }
+            else
+            {
+                // Top gear: sustain strong high-speed pull cleanly
+                mult = _highRpmPowerMultiplier;
+                isPowerband = true;
+            }
+
+            return Clamp(mult, 0.0f, 2.2f);
+        }
+
         private void HandleToggleKey()
         {
             bool down = Game.IsKeyPressed(_toggleKey);
@@ -228,16 +400,20 @@ namespace RealManualGear
                 if (!_enabled)
                 {
                     RestoreVehicle(_lastVeh);
-                    Notification.PostTicker("~y~手动挡已关闭~s~ (已恢复自动挡，按 " + _toggleKey + " 开启)", false);
+                    ResetDynamicTimers();
+                    Notification.PostTicker("~y~手动挡已关闭~s~ (已切换至自动挡 AT，按 " + _toggleKey + " 开启)", false);
                 }
                 else
                 {
+                    ResetDynamicTimers();
                     if (_lastVeh != null && _lastVeh.Exists())
                     {
                         float fwd = Vector3.Dot(_lastVeh.Velocity, _lastVeh.ForwardVector);
                         _selectedGear = GuessGearForSpeed(fwd, _maxGears, _flatMaxVel);
+                        _virtualRpm = Clamp(_lastVeh.CurrentRPM, 0.20f, 0.94f);
+                        _hasMovedSinceLastStop = Math.Abs(fwd) > 2.2f;
                     }
-                    Notification.PostTicker("~g~手动挡已开启~s~ (手柄 A升 / X降，按 " + _toggleKey + " 关闭)", false);
+                    Notification.PostTicker("~g~手动挡已开启 (MT)~s~ (手柄 A升 / X降，按 " + _toggleKey + " 关闭)", false);
                 }
             }
             _wasToggleKeyDown = down;
@@ -258,43 +434,76 @@ namespace RealManualGear
                 {
                     RestoreVehicle(_lastVeh);
                     _lastVeh = null;
+                    ResetDynamicTimers();
                 }
                 return;
             }
+
+            float forwardSpeed = Vector3.Dot(veh.Velocity, veh.ForwardVector);
 
             // Detect vehicle change
             if (_lastVeh == null || _lastVeh.Handle != veh.Handle)
             {
                 RestoreVehicle(_lastVeh);
                 _lastVeh = veh;
+                ResetDynamicTimers();
 
                 int initGears = veh.HandlingData.InitialDriveGears;
                 int curHigh = veh.HighGear;
                 _origHighGear = ClampInt(curHigh > 0 ? curHigh : (initGears > 0 ? initGears : 6), 4, 8);
                 _maxGears = _origHighGear;
 
-                // Read true GTA flat velocity in m/s (InitialDriveMaxFlatVelocity is in m/s)
                 float flatV = veh.HandlingData.InitialDriveMaxFlatVelocity;
                 float est = Function.Call<float>(Hash.GET_VEHICLE_ESTIMATED_MAX_SPEED, veh);
-                if (flatV > 100f) flatV = flatV / 3.6f; // Guard just in case
+                if (flatV > 100f) flatV = flatV / 3.6f;
                 if (flatV < 25f) flatV = est * 0.85f;
-                // Account for EMS / Turbo tuning bump if est > flatV / topRatio
+
                 float topRatio = GetGearRatio(_maxGears, _maxGears);
                 float estFlat = est * topRatio;
-                _flatMaxVel = Clamp(Math.Max(flatV, estFlat * 0.96f), 32f, 95f);
+                _flatMaxVel = Clamp(Math.Max(flatV * 1.02f, estFlat), 32f, 98f);
 
-                float curFwd = Vector3.Dot(veh.Velocity, veh.ForwardVector);
-                _selectedGear = GuessGearForSpeed(curFwd, _maxGears, _flatMaxVel);
-                _virtualRpm = Clamp(veh.CurrentRPM, 0.2f, 0.95f);
-                _blipTimer = 0f;
-                _upshiftLatchTicks = 0;
+                _selectedGear = GuessGearForSpeed(forwardSpeed, _maxGears, _flatMaxVel);
+                _virtualRpm = Clamp(veh.CurrentRPM, 0.20f, 0.94f);
+                _prevForwardSpeed = forwardSpeed;
+                _hasMovedSinceLastStop = Math.Abs(forwardSpeed) > 2.2f;
             }
 
+            // =================================================================
+            // Automatic Mode (AT): zero physics/input interference + always-on HUD
+            // =================================================================
             if (!_enabled)
-                return;
+            {
+                _prevForwardSpeed = forwardSpeed;
+                if (_showHud)
+                {
+                    int nativeGear = veh.CurrentGear;
+                    string autoGearStr;
+                    if (forwardSpeed < -0.45f)
+                        autoGearStr = "R";
+                    else if (nativeGear <= 0)
+                        autoGearStr = (Math.Abs(forwardSpeed) < 0.45f) ? "D" : "1";
+                    else
+                        autoGearStr = nativeGear.ToString();
 
+                    float autoRpm = Clamp(veh.CurrentRPM, 0.18f, 1.0f);
+                    DrawHud(Math.Abs(forwardSpeed), autoGearStr, autoRpm, false, autoRpm >= 0.93f, false, false, false);
+                }
+                return;
+            }
+
+            // =================================================================
+            // Manual Mode (MT)
+            // =================================================================
             float dt = Clamp(Game.LastFrameTime, 0.001f, 0.05f);
-            float forwardSpeed = Vector3.Dot(veh.Velocity, veh.ForwardVector);
+            int nowMs = Game.GameTime;
+
+            // Decay short neutral-RPM memory (helps trigger Launch Control even if RT dips slightly on shift)
+            if (_neutralRpmDecayTimer > 0f)
+            {
+                _neutralRpmDecayTimer -= dt;
+                if (_neutralRpmDecayTimer <= 0f)
+                    _neutralRpmMemory = 0.20f;
+            }
 
             // Disable conflicting controller actions while driving in manual mode
             bool usingGamepad = (Game.LastInputMethod == InputMethod.GamePad);
@@ -314,7 +523,7 @@ namespace RealManualGear
                     Game.DisableControlThisFrame(Control.VehicleCinCam);
             }
 
-            // Read Shift Up / Shift Down inputs (both keyboard and controller, zero RPM gate!)
+            // Read Shift Up / Shift Down inputs
             bool kbUpDown = Game.IsKeyPressed(_shiftUpKey);
             bool kbDnDown = Game.IsKeyPressed(_shiftDownKey);
             bool kbUpPressed = kbUpDown && !_wasShiftUpKeyDown;
@@ -325,7 +534,6 @@ namespace RealManualGear
             bool padUpPressed = usingGamepad && Game.IsControlJustPressed((Control)_shiftUpButton);
             bool padDnPressed = usingGamepad && Game.IsControlJustPressed((Control)_shiftDownButton);
 
-            int nowMs = Game.GameTime;
             bool canShift = (nowMs - _lastShiftTimeMs) >= 65;
 
             if (canShift && (kbUpPressed || padUpPressed))
@@ -336,8 +544,34 @@ namespace RealManualGear
                     _selectedGear++;
                     _lastShiftTimeMs = nowMs;
                     _blipTimer = 0f;
-                    _upshiftLatchTicks = 4; // Force GTA CTransmission to latch into the higher gear immediately
+                    _downshiftSurgeTimer = 0f;
+                    _upshiftLatchTicks = 4;
                     PlayShiftClick();
+
+                    // Guard deliberate standstill upshift (e.g. 1 -> 2 at 0 km/h) against auto-reset
+                    if (prev >= 1 && Math.Abs(forwardSpeed) < 1.5f)
+                    {
+                        _lastManualStopUpshiftMs = nowMs;
+                        _hasMovedSinceLastStop = false;
+                    }
+
+                    // N -> 1 Launch Control check (high-RPM clutch dump!)
+                    if (prev == 0 && _selectedGear == 1 && forwardSpeed < 4.5f && _launchBoostStrength > 0.01f)
+                    {
+                        float launchRpm = Math.Max(_virtualRpm, _neutralRpmMemory);
+                        if (launchRpm >= 0.45f)
+                        {
+                            float intensity = Clamp((launchRpm - 0.38f) / 0.45f, 0.18f, 1.0f);
+                            _launchBoostDuration = 1.35f;
+                            _launchBoostTimer = _launchBoostDuration;
+                            _launchBoostIntensity = intensity;
+                            _launchStartRpm = Clamp(launchRpm, 0.55f, 0.94f);
+                        }
+                    }
+                    else
+                    {
+                        _launchBoostTimer = 0f;
+                    }
                 }
             }
             else if (canShift && (kbDnPressed || padDnPressed))
@@ -350,25 +584,74 @@ namespace RealManualGear
                     _selectedGear--;
                     _lastShiftTimeMs = nowMs;
                     _upshiftLatchTicks = 0;
+                    _launchBoostTimer = 0f;
                     PlayShiftClick();
 
                     if (_selectedGear >= 1 && prev > _selectedGear && forwardSpeed > 3.0f)
                     {
                         float newTop = GetGearTopSpeed(_selectedGear, _maxGears, _flatMaxVel);
-                        float targetRpm = Clamp(0.24f + 0.76f * (forwardSpeed / newTop), 0.45f, 1.0f);
-                        _blipTargetRpm = Clamp(targetRpm + 0.14f, 0.55f, 1.0f);
-                        _blipTimer = 0.14f;
+                        float newRatio = forwardSpeed / newTop;
+                        float targetRpm = Clamp(0.20f + 0.75f * Clamp(newRatio, 0f, 1.0f), 0.40f, 0.94f);
+
+                        // Smooth rev-match blip (capped below 0.95 so it sounds clean & punchy)
+                        _blipTargetRpm = Clamp(targetRpm + 0.08f, 0.48f, 0.95f);
+                        _blipTimer = 0.13f;
+
+                        // Downshift acceleration surge if landed cleanly inside valid powerband
+                        if (newRatio >= 0.42f && newRatio <= 0.96f && _downshiftSurgeStrength > 0.01f)
+                        {
+                            _downshiftSurgeTimer = 0.38f;
+                            _downshiftSurgeIntensity = SmoothStep(0.42f, 0.72f, newRatio);
+                        }
+                        else
+                        {
+                            _downshiftSurgeTimer = 0f;
+                        }
                     }
                 }
             }
 
-            // Apply realistic, fun, forgiving manual gearbox physics
+            // Auto-downshift to 1st gear when coming to a stop (forward gears >= 2 only; never touches N or R)
+            if (_selectedGear >= 1)
+            {
+                if (Math.Abs(forwardSpeed) > 2.2f)
+                {
+                    _hasMovedSinceLastStop = true;
+                    _stoppedTimer = 0f;
+                }
+                else if (_autoDownshiftToFirstOnStop && _selectedGear >= 2 && Math.Abs(forwardSpeed) < 1.1f)
+                {
+                    bool recentlyShiftedAtStop = (nowMs - _lastManualStopUpshiftMs) < 2000;
+                    bool suddenStop = (_prevForwardSpeed > 4.5f && Math.Abs(forwardSpeed) < 1.1f);
+                    if ((_hasMovedSinceLastStop || suddenStop) && !recentlyShiftedAtStop)
+                    {
+                        _stoppedTimer += dt;
+                        if (suddenStop || _stoppedTimer >= 0.12f)
+                        {
+                            _selectedGear = 1;
+                            _hasMovedSinceLastStop = false;
+                            _stoppedTimer = 0f;
+                            _upshiftLatchTicks = 0;
+                            _blipTimer = 0f;
+                            _downshiftSurgeTimer = 0f;
+                            _launchBoostTimer = 0f;
+                            PlayShiftClick();
+                        }
+                    }
+                }
+            }
+
+            // =================================================================
+            // Apply v2 Gearbox Physics
+            // =================================================================
             bool isRedline = false;
             bool isLugging = false;
+            bool isPowerband = false;
+            bool isLaunchActive = false;
 
             if (_selectedGear == 0)
             {
-                // NEUTRAL (N): Free standstill revving
+                // NEUTRAL (N): Free standstill revving + remember RPM for Launch Control
                 Game.DisableControlThisFrame(Control.VehicleAccelerate);
                 float gas = Game.GetDisabledControlValueNormalized(Control.VehicleAccelerate);
 
@@ -381,22 +664,33 @@ namespace RealManualGear
                 veh.Clutch = 0.0f;
                 veh.EngineTorqueMultiplier = 0.0f;
 
-                if (gas > 0.05f)
+                if (gas > 0.04f)
                 {
-                    _virtualRpm = Lerp(_virtualRpm, 1.0f, dt * (5.8f * gas));
-                    if (_virtualRpm >= 0.97f)
+                    float shapedGas = usingGamepad ? (float)Math.Pow(Clamp((gas - 0.04f) / 0.96f, 0f, 1f), 1.35f) : gas;
+                    float revTarget = Clamp(0.24f + 0.73f * shapedGas, 0.24f, 0.96f);
+                    _virtualRpm = Lerp(_virtualRpm, revTarget, dt * (3.2f + 4.0f * shapedGas));
+                    if (_virtualRpm >= 0.935f && gas > 0.85f)
                     {
-                        float osc = (float)Math.Sin(nowMs * 0.085);
-                        _virtualRpm = 0.96f + 0.04f * osc;
+                        float redRpm = ComputeRedlineRpm(nowMs, 0.945f);
+                        _virtualRpm = Lerp(_virtualRpm, redRpm, dt * 10f);
                         isRedline = true;
                     }
                 }
                 else
                 {
-                    _virtualRpm = Lerp(_virtualRpm, 0.20f, dt * 3.8f);
+                    _virtualRpm = Lerp(_virtualRpm, 0.20f, dt * 3.4f);
                 }
 
-                veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 1.0f);
+                if (_virtualRpm > _neutralRpmMemory || _neutralRpmDecayTimer <= 0.1f)
+                {
+                    if (_virtualRpm >= 0.42f)
+                    {
+                        _neutralRpmMemory = _virtualRpm;
+                        _neutralRpmDecayTimer = 0.42f;
+                    }
+                }
+
+                veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 0.96f);
             }
             else if (_selectedGear == -1)
             {
@@ -412,9 +706,10 @@ namespace RealManualGear
 
                 if (gas > 0.05f)
                 {
-                    Game.SetControlValueNormalized(Control.VehicleBrake, gas);
+                    float shapedGas = usingGamepad ? (float)Math.Pow(Clamp((gas - 0.04f) / 0.96f, 0f, 1f), 1.5f) : gas;
+                    Game.SetControlValueNormalized(Control.VehicleBrake, shapedGas);
                     float revSpeed = Math.Max(0f, -forwardSpeed);
-                    float revRpm = Clamp(0.22f + (revSpeed / 14f) * 0.72f + gas * 0.10f, 0.22f, 0.98f);
+                    float revRpm = Clamp(0.22f + (revSpeed / 15f) * 0.68f + shapedGas * 0.08f, 0.22f, 0.94f);
                     _virtualRpm = Lerp(_virtualRpm, revRpm, dt * 8f);
                     veh.CurrentRPM = _virtualRpm;
                 }
@@ -433,7 +728,7 @@ namespace RealManualGear
             else
             {
                 // FORWARD GEARS (1..N)
-                float throttle = Game.GetControlValueNormalized(Control.VehicleAccelerate);
+                float rawThrottle = Game.GetControlValueNormalized(Control.VehicleAccelerate);
                 float brake = Game.GetControlValueNormalized(Control.VehicleBrake);
 
                 // Prevent accidental reversing when holding brake at a standstill
@@ -446,19 +741,15 @@ namespace RealManualGear
                     }
                 }
 
-                // 1) HARD-LOCK HighGear = _selectedGear so GTA V NEVER auto-upshifts past our chosen gear!
+                // Lock HighGear so GTA V never auto-upshifts past chosen gear
                 veh.HighGear = _selectedGear;
-
-                // Read GTA's real gear BEFORE we write it, to know if GTA tried to pull it down
                 int actualGear = veh.CurrentGear;
                 float nativeRpm = veh.CurrentRPM;
 
-                // Force GTA to stay in _selectedGear
                 veh.CurrentGear = _selectedGear;
                 veh.NextGear = _selectedGear;
                 veh.Clutch = 1.0f;
 
-                // If user just upshifted early (green/yellow) and GTA hadn't latched yet, help latch cleanly
                 if (_upshiftLatchTicks > 0)
                 {
                     _upshiftLatchTicks--;
@@ -471,153 +762,248 @@ namespace RealManualGear
 
                 float gearTop = GetGearTopSpeed(_selectedGear, _maxGears, _flatMaxVel);
                 float speedRatio = Math.Max(0f, forwardSpeed) / gearTop;
+                float mechRpm = 0.20f + 0.75f * Clamp(speedRatio, 0f, 1.0f);
 
-                // Case A: LOW GEAR AT HIGH SPEED (Over-rev / Redline + Smooth Engine Braking)
-                // Triggered either by real GTA native redline OR overspeeding past gearTop
-                if (_selectedGear < _maxGears && (forwardSpeed > gearTop * 0.99f))
+                // Gamepad deadzone + progressive throttle multiplier (total wheel force ~ t^exponent)
+                float t = rawThrottle;
+                float pedalFactor = 1.0f;
+                if (usingGamepad && _throttleCurveExponent > 1.01f && rawThrottle > 0.001f)
+                {
+                    t = Clamp((rawThrottle - 0.04f) / 0.96f, 0f, 1f);
+                    pedalFactor = (t <= 0.001f) ? 0.0f : (float)Math.Pow(t, _throttleCurveExponent - 1.0f);
+                }
+
+                // Case A: GENUINE OVERSPEED (> 108% gearTop in non-top gear) -> Softened over-rev + smooth limiter
+                if (_selectedGear < _maxGears && speedRatio > 1.08f)
                 {
                     isRedline = true;
-                    float overspeed = forwardSpeed - gearTop;
-                    float bounce = ((nowMs / 44) % 2 == 0) ? 1.0f : 0.945f;
+                    _downshiftSurgeTimer = 0f;
+                    _launchBoostTimer = 0f;
 
-                    if (overspeed > gearTop * 0.04f)
-                    {
-                        // Downshifted into low gear at high speed -> screaming redline + smooth engine braking!
-                        _virtualRpm = 0.98f + 0.02f * (float)Math.Sin(nowMs * 0.09);
-                        veh.CurrentRPM = Clamp(_virtualRpm, 0.95f, 1.0f);
-                        veh.EngineTorqueMultiplier = 0.0f;
+                    float overspeed = forwardSpeed - (gearTop * 1.06f);
+                    float redTarget = ComputeRedlineRpm(nowMs, (rawThrottle > 0.2f) ? 0.950f : 0.935f);
+                    _virtualRpm = Lerp(_virtualRpm, redTarget, dt * 10f);
+                    veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.96f);
+                    veh.EngineTorqueMultiplier = 0.0f;
 
-                        if (veh.IsOnAllWheels)
-                        {
-                            float baseDecel = (2.2f + overspeed * 0.42f) * _engineBrakingStrength;
-                            float decel = Clamp(baseDecel, 1.8f, 11.0f);
-                            float newFwd = Math.Max(gearTop, forwardSpeed - decel * dt);
-                            veh.Velocity = veh.Velocity - (veh.ForwardVector * (forwardSpeed - newFwd));
-                        }
-                    }
-                    else
+                    if (veh.IsOnAllWheels && overspeed > 0f && _engineBrakingStrength > 0.01f)
                     {
-                        // Holding redline at gear top speed: fun rat-tat-tat limiter bounce!
-                        if (throttle > 0.1f)
+                        float decel;
+                        if (rawThrottle > 0.25f)
                         {
-                            _virtualRpm = bounce;
-                            veh.CurrentRPM = bounce;
-                            veh.EngineTorqueMultiplier = 0.15f;
+                            // On-throttle overspeed: very gentle speed bleed (never hits a brick wall!)
+                            decel = Clamp((0.75f + overspeed * 0.09f) * _engineBrakingStrength, 0.5f, 1.8f);
                         }
                         else
                         {
-                            _virtualRpm = Lerp(_virtualRpm, Clamp(nativeRpm, 0.25f, 0.96f), dt * 6f);
-                            veh.EngineTorqueMultiplier = 1.0f;
-                            if (veh.IsOnAllWheels && forwardSpeed > 5f)
-                            {
-                                veh.Velocity = veh.Velocity - (veh.ForwardVector * (1.2f * _engineBrakingStrength * dt));
-                            }
+                            // Off-throttle overspeed: smooth, controlled engine braking for corner entry
+                            decel = Clamp((1.40f + overspeed * 0.18f) * _engineBrakingStrength, 1.1f, 4.2f);
                         }
+                        float newFwd = Math.Max(gearTop * 1.04f, forwardSpeed - decel * dt);
+                        veh.Velocity = veh.Velocity - (veh.ForwardVector * (forwardSpeed - newFwd));
                     }
                 }
                 else
                 {
-                    // Case B: NORMAL & FORGIVING HIGH-GEAR LOW-SPEED DRIVING
-                    float mechRpm = 0.20f + 0.78f * Clamp(speedRatio, 0f, 1.0f);
+                    // Case B: NORMAL DRIVING, POWERBAND ACCELERATION, LAUNCH CONTROL & SOFT REDLINE CUSHION
+                    float powerbandMult = ComputePowerbandMultiplier(_selectedGear, speedRatio, out isLugging, out isPowerband);
+                    if (rawThrottle <= 0.15f)
+                        isLugging = false;
 
-                    // Only apply gentle lugging when genuinely in a tall gear at very low speed
-                    // (NEVER punishes normal green/yellow upshifts!)
-                    if (_selectedGear >= 3 && speedRatio < 0.30f)
+                    // Throttle-to-RPM Natural Cruise Equilibrium (lets light RT hold steady RPM/speed!)
+                    float cruiseFactor = 1.0f;
+                    if (usingGamepad && _cruiseEquilibriumStrength > 0.01f && t > 0.01f && t < 0.84f && _launchBoostTimer <= 0f)
                     {
-                        isLugging = (throttle > 0.15f);
-                        float lowFrac = Clamp(speedRatio / 0.30f, 0f, 1f);
-                        float baseMin = Clamp(0.48f - (_selectedGear - 3) * 0.09f, 0.20f, 0.48f);
-                        float effectiveMin = Lerp(1.0f, baseMin, Clamp(_luggingStrength, 0f, 1.5f));
-                        float torqueMult = effectiveMin + (1.0f - effectiveMin) * lowFrac;
-
-                        veh.EngineTorqueMultiplier = Clamp(torqueMult, 0.18f, 1.0f);
-
-                        // Keep RPM genuinely low & deep during heavy lugging
-                        float targetRpm = Clamp(mechRpm + throttle * 0.05f, 0.22f, 0.48f);
-                        _virtualRpm = Lerp(_virtualRpm, targetRpm, dt * 10f);
-                        veh.CurrentRPM = _virtualRpm;
-                    }
-                    else
-                    {
-                        // Full crisp power! NEVER choke native engine acceleration!
-                        veh.EngineTorqueMultiplier = 1.0f;
-
-                        // If downshift rev-match blip is active, spike RPM cleanly
-                        if (_blipTimer > 0f)
+                        float targetEqRpm = 0.28f + 0.82f * (float)Math.Pow(t, 0.88f);
+                        float rpmMargin = targetEqRpm - mechRpm;
+                        if (rpmMargin < 0.10f)
                         {
-                            _blipTimer -= dt;
-                            _virtualRpm = Lerp(_virtualRpm, _blipTargetRpm, dt * 18f);
-                            veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 1.0f);
+                            float rawCruise = SmoothStep(-0.04f, 0.10f, rpmMargin);
+                            cruiseFactor = Lerp(1.0f, Math.Max(0.04f, rawCruise), _cruiseEquilibriumStrength);
+
+                            // If coasting slightly above light-RT target, add subtle natural aero/pumping drag to settle cleanly
+                            if (rpmMargin < -0.02f && veh.IsOnAllWheels && forwardSpeed > 3.0f && brake < 0.05f)
+                            {
+                                float settleDrag = Clamp((-rpmMargin) * 2.4f * _cruiseEquilibriumStrength, 0f, 1.15f);
+                                veh.Velocity = veh.Velocity - (veh.ForwardVector * (settleDrag * dt));
+                            }
+                        }
+                    }
+
+                    // Downshift Surge (brief kickdown punch after downshifting into valid powerband)
+                    float surgeBonus = 1.0f;
+                    if (_downshiftSurgeTimer > 0f)
+                    {
+                        _downshiftSurgeTimer -= dt;
+                        if (rawThrottle > 0.35f && brake < 0.1f && speedRatio < 0.96f)
+                        {
+                            float sFrac = Clamp(_downshiftSurgeTimer / 0.38f, 0f, 1f);
+                            surgeBonus = 1.0f + (0.20f * _downshiftSurgeIntensity * _downshiftSurgeStrength * sFrac);
+                            if (veh.IsOnAllWheels)
+                            {
+                                float extraDownshiftAccel = 1.9f * _downshiftSurgeIntensity * _downshiftSurgeStrength * sFrac * rawThrottle;
+                                veh.Velocity = veh.Velocity + (veh.ForwardVector * (extraDownshiftAccel * dt));
+                            }
+                        }
+                        else if (rawThrottle < 0.15f || brake > 0.15f)
+                        {
+                            _downshiftSurgeTimer = 0f;
+                        }
+                    }
+
+                    // Launch Control (N -> 1 high-RPM launch boost!)
+                    float launchMult = 1.0f;
+                    if (_launchBoostTimer > 0f && _selectedGear == 1)
+                    {
+                        if (rawThrottle < 0.15f || brake > 0.20f || speedRatio > 0.94f)
+                        {
+                            _launchBoostTimer = 0f;
                         }
                         else
                         {
-                            // Let GTA V's real physics RPM shine! (Never force it down below real RPM,
-                            // which prevents cars from ever getting stuck in yellow below GTA's shift point!)
-                            float targetRpm = Math.Max(nativeRpm, mechRpm);
-                            if (_selectedGear == 1 && forwardSpeed < 6.0f)
-                                targetRpm = Math.Max(targetRpm, 0.20f + throttle * 0.45f);
-                            if (targetRpm >= 0.94f)
-                                isRedline = true;
+                            isLaunchActive = true;
+                            _launchBoostTimer -= dt;
+                            float lFrac = Clamp(_launchBoostTimer / _launchBoostDuration, 0f, 1f);
+                            launchMult = 1.0f + (0.50f * _launchBoostIntensity * _launchBoostStrength * (0.4f + 0.6f * lFrac));
 
-                            _virtualRpm = Lerp(_virtualRpm, targetRpm, dt * 14f);
-                            // Only write CurrentRPM if GTA dropped gear or we're smoothing; otherwise let native audio breathe!
-                            if (actualGear != _selectedGear)
+                            if (veh.IsOnAllWheels && speedRatio < 0.88f)
                             {
-                                veh.CurrentRPM = Clamp(mechRpm + throttle * 0.06f, 0.22f, 0.99f);
+                                float extraLaunchAccel = 5.2f * _launchBoostIntensity * _launchBoostStrength * (float)Math.Pow(lFrac, 0.75f) * Clamp(rawThrottle, 0.45f, 1.0f);
+                                veh.Velocity = veh.Velocity + (veh.ForwardVector * (extraLaunchAccel * dt));
                             }
+                        }
+                    }
+
+                    // Combine all torque layers cleanly
+                    float finalTorque = powerbandMult * pedalFactor * cruiseFactor * surgeBonus * launchMult;
+                    if (isLaunchActive)
+                    {
+                        // During Launch Control, bypass gentle low-RPM cruise floor so N->1 launch truly rockets off the line!
+                        finalTorque = Math.Max(finalTorque, 1.05f * Clamp(rawThrottle, 0.55f, 1.0f) * launchMult);
+                    }
+                    veh.EngineTorqueMultiplier = Clamp(finalTorque, 0.0f, 2.5f);
+
+                    // Soft engine drag when completely off throttle near redline
+                    if (_selectedGear < _maxGears && speedRatio > 0.96f && rawThrottle <= 0.08f && veh.IsOnAllWheels && forwardSpeed > 5f)
+                    {
+                        float gentleDrag = 0.95f * _engineBrakingStrength * dt;
+                        veh.Velocity = veh.Velocity - (veh.ForwardVector * gentleDrag);
+                    }
+
+                    // =============================================================
+                    // Smooth, Speed-Anchored RPM (no high-RPM low-speed snapping!)
+                    // =============================================================
+                    if (_selectedGear < _maxGears && speedRatio >= 0.98f)
+                    {
+                        isRedline = true;
+                        float redTarget = ComputeRedlineRpm(nowMs, (rawThrottle > 0.15f) ? 0.948f : 0.925f);
+                        _virtualRpm = Lerp(_virtualRpm, redTarget, dt * 10f);
+                        veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.96f);
+                    }
+                    else if (_blipTimer > 0f)
+                    {
+                        _blipTimer -= dt;
+                        _virtualRpm = Lerp(_virtualRpm, _blipTargetRpm, dt * 18f);
+                        veh.CurrentRPM = Clamp(_virtualRpm, 0.22f, 0.95f);
+                    }
+                    else
+                    {
+                        float loadTerm = (usingGamepad ? (float)Math.Pow(t, 1.35f) : rawThrottle) * 0.045f;
+                        float targetRpm = Clamp(mechRpm + loadTerm, 0.20f, 0.95f);
+
+                        // Launch Control clutch-bite RPM transition (smoothly settles from revved N RPM into 1st gear pull)
+                        if (isLaunchActive)
+                        {
+                            float elapsed = 1.0f - Clamp(_launchBoostTimer / _launchBoostDuration, 0f, 1f);
+                            float biteRpm = Lerp(_launchStartRpm * 0.90f, Math.Max(targetRpm, 0.58f), SmoothStep(0.0f, 0.45f, elapsed));
+                            targetRpm = Clamp(Math.Max(targetRpm, biteRpm), 0.25f, 0.95f);
+                        }
+                        else if (speedRatio >= 0.88f && rawThrottle > 0.65f && nativeRpm >= 0.96f)
+                        {
+                            // Sync gently if a specific car's native gear tops out slightly early
+                            targetRpm = Math.Max(targetRpm, 0.935f);
+                        }
+
+                        if (targetRpm >= 0.92f)
+                            isRedline = true;
+
+                        _virtualRpm = Lerp(_virtualRpm, targetRpm, dt * 11f);
+
+                        // Prevent native wheelspin / inertia spikes from screaming at low speed,
+                        // while letting engine audio breathe naturally near mechanical RPM.
+                        if (isLaunchActive || isLugging || actualGear != _selectedGear || nativeRpm > targetRpm + 0.07f)
+                        {
+                            veh.CurrentRPM = Clamp(_virtualRpm, 0.20f, 0.955f);
+                        }
+                        else
+                        {
+                            veh.CurrentRPM = Clamp(Lerp(nativeRpm, _virtualRpm, 0.60f), 0.20f, 0.955f);
                         }
                     }
                 }
             }
 
+            _prevForwardSpeed = forwardSpeed;
+
             if (_showHud)
             {
-                DrawHud(veh, Math.Abs(forwardSpeed), isRedline, isLugging);
+                string gearStr = (_selectedGear == -1) ? "R" : (_selectedGear == 0 ? "N" : _selectedGear.ToString());
+                DrawHud(Math.Abs(forwardSpeed), gearStr, Clamp(_virtualRpm, 0.18f, 1.0f), true, isRedline, isLugging, isLaunchActive, isPowerband);
             }
         }
 
-        private void DrawHud(Vehicle veh, float speedMs, bool isRedline, bool isLugging)
+        private void DrawHud(float speedMs, string gearStr, float rpm, bool isManual, bool isRedline, bool isLugging, bool isLaunchActive, bool isPowerband)
         {
             float displaySpeed = _useMph ? (speedMs * 2.23694f) : (speedMs * 3.6f);
             string unit = _useMph ? "MPH" : "KM/H";
-            string gearStr = (_selectedGear == -1) ? "R" : (_selectedGear == 0 ? "N" : _selectedGear.ToString());
-            float rpm = Clamp(veh.CurrentRPM, 0.15f, 1.0f);
+            string modeTag = isManual ? "MT" : "AT";
 
             float x = _hudX;
             float y = _hudY;
-            float w = 148f;
-            float h = 76f;
+            float w = 154f;
+            float h = 78f;
 
-            var bg = new ContainerElement(new PointF(x, y), new SizeF(w, h), Color.FromArgb(165, 14, 16, 20));
+            var bg = new ContainerElement(new PointF(x, y), new SizeF(w, h), Color.FromArgb(168, 14, 16, 20));
             bg.Draw();
 
             Color gearColor = Color.White;
-            if (isRedline || rpm >= 0.92f) gearColor = Color.FromArgb(255, 255, 65, 65);
+            if (isLaunchActive) gearColor = Color.FromArgb(255, 76, 230, 255);
+            else if (isRedline || rpm >= 0.91f) gearColor = Color.FromArgb(255, 255, 68, 68);
             else if (isLugging) gearColor = Color.FromArgb(255, 255, 190, 55);
-            else if (_selectedGear == 0) gearColor = Color.FromArgb(255, 110, 215, 255);
-            else if (_selectedGear == -1) gearColor = Color.FromArgb(255, 255, 145, 50);
+            else if (gearStr == "N") gearColor = Color.FromArgb(255, 110, 215, 255);
+            else if (gearStr == "R") gearColor = Color.FromArgb(255, 255, 145, 50);
+            else if (!isManual) gearColor = Color.FromArgb(255, 205, 222, 240);
 
-            var gearTxt = new TextElement(gearStr, new PointF(x + 26f, y + 6f), 0.95f, gearColor, Font.ChaletLondon, Alignment.Center, true, true);
+            var gearTxt = new TextElement(gearStr, new PointF(x + 27f, y + 5f), 0.94f, gearColor, Font.ChaletLondon, Alignment.Center, true, true);
             gearTxt.Draw();
 
-            var spdTxt = new TextElement(((int)Math.Round(displaySpeed)).ToString(), new PointF(x + 96f, y + 8f), 0.68f, Color.White, Font.ChaletLondon, Alignment.Center, true, true);
+            // Mode badge (MT / AT) under gear indicator
+            Color modeColor = isManual
+                ? (isLaunchActive ? Color.FromArgb(255, 76, 230, 255) : Color.FromArgb(235, 85, 225, 135))
+                : Color.FromArgb(210, 155, 175, 198);
+            string badgeLabel = isLaunchActive ? "LC" : modeTag;
+            var modeTxt = new TextElement(badgeLabel, new PointF(x + 27f, y + 40f), 0.25f, modeColor, Font.ChaletLondon, Alignment.Center, false, false);
+            modeTxt.Draw();
+
+            var spdTxt = new TextElement(((int)Math.Round(displaySpeed)).ToString(), new PointF(x + 100f, y + 8f), 0.68f, Color.White, Font.ChaletLondon, Alignment.Center, true, true);
             spdTxt.Draw();
 
-            var unitTxt = new TextElement(unit, new PointF(x + 96f, y + 38f), 0.28f, Color.FromArgb(200, 190, 198, 210), Font.ChaletLondon, Alignment.Center, false, false);
+            var unitTxt = new TextElement(unit, new PointF(x + 100f, y + 39f), 0.27f, Color.FromArgb(200, 190, 198, 210), Font.ChaletLondon, Alignment.Center, false, false);
             unitTxt.Draw();
 
             float barX = x + 10f;
-            float barY = y + 58f;
+            float barY = y + 60f;
             float barW = w - 20f;
             float barH = 8f;
 
-            var barBg = new ContainerElement(new PointF(barX, barY), new SizeF(barW, barH), Color.FromArgb(180, 45, 50, 58));
+            var barBg = new ContainerElement(new PointF(barX, barY), new SizeF(barW, barH), Color.FromArgb(185, 45, 50, 58));
             barBg.Draw();
 
-            float fillFrac = Clamp((rpm - 0.18f) / 0.82f, 0.02f, 1.0f);
+            float fillFrac = Clamp((rpm - 0.18f) / 0.77f, 0.02f, 1.0f);
             Color barColor = Color.FromArgb(255, 70, 210, 120);
-            if (rpm >= 0.90f) barColor = Color.FromArgb(255, 255, 55, 55);
-            else if (rpm >= 0.72f) barColor = Color.FromArgb(255, 255, 180, 45);
+            if (isLaunchActive) barColor = Color.FromArgb(255, 76, 230, 255);
+            else if (isRedline || rpm >= 0.91f) barColor = Color.FromArgb(255, 255, 55, 55);
+            else if (isPowerband || rpm >= 0.65f) barColor = Color.FromArgb(255, 255, 182, 48);
             else if (isLugging) barColor = Color.FromArgb(255, 230, 155, 50);
 
             var barFill = new ContainerElement(new PointF(barX, barY), new SizeF(barW * fillFrac, barH), barColor);
