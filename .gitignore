@@ -1,0 +1,24 @@
+# Compiled binaries & build outputs
+*.dll
+*.pdb
+*.exe
+*.asi
+*.log
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# Large game archives & third-party mod packs
+*.rpf
+*.7z
+*.zip
+*.rar
+*.awc
+
+# OS / Editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

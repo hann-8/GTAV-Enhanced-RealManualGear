@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+<AddedVehicleModels>
+	<VehModel modelName="POSTLUDE" modelHash="0xee6f8f79" customName="后奏santana" />
+	<VehModel modelName="GB200" modelHash="0x71cbea98" customName="GB200" />
+	<VehModel modelName="TEZERACT" modelHash="0x3d7c6410" customName="泰泽拉克" />
+	<VehModel modelName="VIRTUE" modelHash="0x27e34161" customName="美德" />
+	<VehModel modelName="TAIPAN" modelHash="0xbc5dc07e" customName="泰斑" />
+	<VehModel modelName="ORACLE" modelHash="0xe18195b2" customName="先知" />
+	<VehModel modelName="EMPEROR" modelHash="0x8fc3aadc" customName="皇霸天" />
+	<VehModel modelName="dym5cs" modelHash="0x0f842874" customName="宝马 M5 CS (2021)" />
+	<VehModel modelName="m3g80" modelHash="0x66894197" customName="宝马 M3 G80 雷霆版 (2025)" />
+	<VehModel modelName="m4comp" modelHash="0x0b659d33" customName="宝马 M4 雷霆版 (2025)" />
+	<VehModel modelName="wide" modelHash="0x8b5dc70d" customName="宝马 M8 雷霆宽体版" />
+	<VehModel modelName="m2cs" modelHash="0x2998b78b" customName="宝马 M2 CS (2026)" />
+	<VehModel modelName="mmsc" modelHash="0x57d7527a" customName="奔驰 迈巴赫 S级" />
+	<VehModel modelName="amg63s" modelHash="0x6cec36b6" customName="奔驰 AMG E 63 S (W213)" />
+	<VehModel modelName="rs322" modelHash="0x71e00691" customName="奥迪 RS3 Sportback (2022)" />
+	<VehModel modelName="avantcps" modelHash="0x8582aa3e" customName="奥迪 RS4 Avant 竞速版" />
+	<VehModel modelName="abtrs7" modelHash="0x7cc6520b" customName="奥迪 ABT RS7-R" />
+	<VehModel modelName="24x6m" modelHash="0x56d9fefd" customName="宝马 X6M 雷霆版 (2024)" />
+	<VehModel modelName="mgls600" modelHash="0xa691abff" customName="奔驰 迈巴赫 GLS 600" />
+	<VehModel modelName="clss63" modelHash="0xf7d5f51a" customName="奔驰 AMG CLS 63 S" />
+	<VehModel modelName="mrrc" modelHash="0x1e48e3cc" customName="劳斯莱斯 库里南 (2026)" />
+	<VehModel modelName="alpina" modelHash="0x1538c698" customName="宝马 Alpina XB7" />
+	<VehModel modelName="300vxr" modelHash="0x6077f729" customName="丰田 兰德酷路泽 LC300 VX.R" />
+	<VehModel modelName="m5g90" modelHash="0x475d1bfc" customName="宝马 M5 (G90)" />
+	<VehModel modelName="m3cst" modelHash="0x9eeb3def" customName="宝马 M3 CS 旅行版 (2026)" />
+	<VehModel modelName="3erg20" modelHash="0x95724cbf" customName="宝马 330i M运动版 (G20)" />
+	<VehModel modelName="amgcle27" modelHash="0x27774fc9" customName="奔驰 AMG CLE 53 (2027)" />
+	<VehModel modelName="man63" modelHash="0xf58204ce" customName="奔驰 SL63 Mansory (电动敞篷)" />
+	<VehModel modelName="cv5" modelHash="0x58b528ef" customName="凯迪拉克 CT5-V Blackwing" />
+	<VehModel modelName="waldlc" modelHash="0x31e34edc" customName="雷克萨斯 LC 500 WALD" />
+	<VehModel modelName="zagato" modelHash="0x12af94db" customName="阿斯顿马丁 DBS GT Zagato" />
+	<VehModel modelName="durango18" modelHash="0x2501e04a" customName="道奇 杜兰戈 SRT (2018)" />
+	<VehModel modelName="fmdh" modelHash="0xfef1efcd" customName="福特 野马 Dark Horse" />
+	<VehModel modelName="pologti14" modelHash="0x252cc98e" customName="大众 Polo GTI Mk5 (2014)" />
+	<VehModel modelName="hellcat" modelHash="0x29d7a74a" customName="道奇 挑战者 SRT 地狱猫 Redeye" />
+	<VehModel modelName="redeye" modelHash="0x5503bba1" customName="道奇 战马 SRT 地狱猫 Redeye" />
+	<VehModel modelName="ital50" modelHash="0x1c21c979" customName="日产 GT-R50 by Italdesign" />
+</AddedVehicleModels>
